@@ -1525,3 +1525,16 @@ fn cbpr_raw_header_and_control_checks_apply_to_supported_untyped_message() {
     assert!(has_error_with_rule(&control, "CBPR_CONTROL_CHAR"));
     assert!(!has_error_with_rule(&control, "CBPR_BAH_REQUIRED"));
 }
+
+#[test]
+fn advertised_messages_without_field_rules_cannot_pass() {
+    let xml = include_str!("../../../testdata/xml/pain/pain_001_001_11_minimal.xml");
+    let result = SepaValidator::new().validate(xml, "pain.001.001.11");
+    assert!(!result.is_valid());
+    assert!(has_error_with_rule(&result, "SCHEME_NO_RULES"));
+
+    let oversized = format!("<Document>{}</Document>", "x".repeat(65 * 1024));
+    let result = FedNowValidator::new().validate(&oversized, "pacs.002.001.14");
+    assert!(has_error_with_rule(&result, "SCHEME_NO_RULES"));
+    assert!(has_error_with_rule(&result, "FEDNOW_MSG_SIZE"));
+}

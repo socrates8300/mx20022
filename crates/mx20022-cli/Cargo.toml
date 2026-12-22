@@ -23,6 +23,8 @@ mx20022-codegen = { workspace = true }
 mx20022-model = { workspace = true, features = ["all"] }
 clap.workspace = true
 serde.workspace = true
+serde_ignored.workspace = true
+quick-xml.workspace = true
 
 [lints]
 workspace = true

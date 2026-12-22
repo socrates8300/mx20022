@@ -152,8 +152,8 @@ pub fn document_xml(xml: &str) -> Result<&str, ParseError> {
 /// XML, while the generated model represents that payload as a string.
 /// The opaque contents of every `SplmtryData/Envlp` element are therefore
 /// **dropped** (replaced by a placeholder string) before deserialization.
-/// Use [`strip_opaque_envelopes`] directly when you need to inspect or
-/// preserve the original supplementary XML.
+/// Keep the original input to inspect or preserve supplementary XML.
+/// [`strip_opaque_envelopes`] returns only the lossy view.
 ///
 /// # Errors
 ///
@@ -256,6 +256,11 @@ pub fn strip_opaque_envelopes(xml: &str) -> Result<Cow<'_, str>, ParseError> {
         }
     }
 
+    if !stack.is_empty() {
+        return Err(ParseError::InvalidEnvelope(
+            "XML ended with an unclosed element".into(),
+        ));
+    }
     if opaque_ranges.is_empty() {
         return Ok(Cow::Borrowed(xml));
     }
@@ -437,5 +442,15 @@ mod tests {
         // panics. In practice the body matches, so:
         let v: Foo = from_str_in_envelope(xml).expect("body matches Foo");
         assert_eq!(v.x, 42);
+    }
+
+    #[test]
+    fn truncated_opaque_envelope_is_an_error() {
+        for xml in [
+            "<Document><SplmtryData><Envlp>",
+            "<Document><SplmtryData><Envlp/></SplmtryData>",
+        ] {
+            assert!(strip_opaque_envelopes(xml).is_err());
+        }
     }
 }

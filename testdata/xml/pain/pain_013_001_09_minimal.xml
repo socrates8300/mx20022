@@ -22,6 +22,17 @@
           <BICFI>AAAAGB2LXXX</BICFI>
         </FinInstnId>
       </DbtrAgt>
+      <CdtTrfTx>
+        <PmtId>
+          <EndToEndId>E2E-20240101-001</EndToEndId>
+        </PmtId>
+        <Amt><InstdAmt Ccy="EUR">1000.00</InstdAmt></Amt>
+        <ChrgBr>SHAR</ChrgBr>
+        <CdtrAgt>
+          <FinInstnId><BICFI>BANKDEFFXXX</BICFI></FinInstnId>
+        </CdtrAgt>
+        <Cdtr><Nm>Alice Smith</Nm></Cdtr>
+      </CdtTrfTx>
     </PmtInf>
   </CdtrPmtActvtnReq>
 </Document>

@@ -17,7 +17,7 @@ pub fn mt940_to_camt053(
     msg_id: &str,
     creation_time: &str,
 ) -> Result<TranslationResult<camt053::Document>, TranslationError> {
-    let mut warnings = TranslationWarnings::default();
+    let warnings = TranslationWarnings::default();
 
     // ------------------------------------------------------------------
     // GroupHeader81
@@ -46,8 +46,11 @@ pub fn mt940_to_camt053(
     // ------------------------------------------------------------------
     let stmt_id = camt053::Max35Text(mt940.transaction_reference.clone());
 
-    // Try to parse the statement number from :28C: (format: NNN/NNN)
-    let elctrnc_seq_nb: Option<camt053::Number> = parse_statement_number(&mt940.statement_number);
+    let (number, page) = parse_statement_number(&mt940.statement_number)?;
+    let stmt_pgntn = page.map(|pg_nb| camt053::Pagination1 {
+        pg_nb,
+        last_pg_ind: camt053::YesNoIndicator(mt940.closing_balance.balance_type == 'F'),
+    });
 
     // ------------------------------------------------------------------
     // Balances (:60F/M: opening, :62F/M: closing, :64: closing available)
@@ -89,23 +92,38 @@ pub fn mt940_to_camt053(
     // opening balance.
     // ------------------------------------------------------------------
     let stmt_currency = mt940.opening_balance.currency.as_str();
-    let mut ntry_vec: Vec<camt053::ReportEntry13> = Vec::new();
-    for sl in &mt940.statement_lines {
-        match build_entry(sl, stmt_currency) {
-            Ok(entry) => ntry_vec.push(entry),
-            Err(e) => {
-                warnings.add(":61:", format!("skipped statement line: {e}"));
-            }
-        }
+    if stmt_currency.is_empty() {
+        return Err(TranslationError::MissingField {
+            field: "Bal[OPBD]/Amt/@Ccy".into(),
+            context: "mt940_to_camt053 statement currency".into(),
+        });
     }
+
+    // MT940 debit/credit marks: `RC` reverses a credit (net debit) and `RD`
+    // reverses a debit (net credit). Both set RvslInd so the reversal is not
+    // lost.
+    if bal_vec
+        .iter()
+        .any(|balance| balance.amt.ccy.0 != stmt_currency)
+    {
+        return Err(TranslationError::InvalidFieldValue {
+            field: "balance".into(),
+            detail: "MT940 balances must share one currency".into(),
+        });
+    }
+    let ntry_vec = mt940
+        .statement_lines
+        .iter()
+        .map(|line| build_entry(line, stmt_currency))
+        .collect::<Result<_, _>>()?;
 
     // ------------------------------------------------------------------
     // AccountStatement12
     // ------------------------------------------------------------------
     let stmt = camt053::AccountStatement12 {
         id: stmt_id,
-        stmt_pgntn: None,
-        elctrnc_seq_nb,
+        stmt_pgntn,
+        elctrnc_seq_nb: Some(number),
         rptg_seq: None,
         lgl_seq_nb: None,
         cre_dt_tm: None,
@@ -162,14 +180,25 @@ fn build_account_id(account_id: &str) -> ChoiceWrapper<camt053::AccountIdentific
 
 /// Parse the statement / sequence number from the `:28C:` value.
 ///
-/// Format: `NNN/NNN` — returns the first number.
-fn parse_statement_number(s: &str) -> Option<camt053::Number> {
-    let first = s.split('/').next().unwrap_or("").trim();
-    if first.chars().all(|c| c.is_ascii_digit()) && !first.is_empty() {
-        Some(camt053::Number(first.to_string()))
-    } else {
-        None
+/// A missing page and the default first page have the same representation.
+fn parse_statement_number(
+    s: &str,
+) -> Result<(camt053::Number, Option<camt053::Max5NumericText>), TranslationError> {
+    let (number, page) = s.split_once('/').unwrap_or((s, "1"));
+    if [number, page]
+        .iter()
+        .any(|n| n.is_empty() || n.len() > 5 || !n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(TranslationError::InvalidFieldValue {
+            field: ":28C:".into(),
+            detail: "expected a statement number and optional page of up to five digits each"
+                .into(),
+        });
     }
+    Ok((
+        camt053::Number(number.to_owned()),
+        (page != "1").then(|| camt053::Max5NumericText(page.to_owned())),
+    ))
 }
 
 /// Convert an MT `Balance` struct into a `camt.053` `CashBalance8`.
@@ -218,24 +247,11 @@ fn build_balance(
 
 /// Build a `ReportEntry13` from a `StatementLine`.
 ///
-/// `stmt_currency` is the ISO 4217 currency that applies to the whole
-/// MT940 statement (taken from the `:60F:` opening balance). Returns
-/// [`TranslationError::MissingField`] when it is empty, since
-/// camt.053's `ReportEntry/Amt/@Ccy` is mandatory.
+/// Entries inherit the validated currency of the opening balance.
 fn build_entry(
     sl: &StatementLine,
     stmt_currency: &str,
 ) -> Result<camt053::ReportEntry13, TranslationError> {
-    if stmt_currency.is_empty() {
-        return Err(TranslationError::MissingField {
-            field: "Bal[OPBD]/Amt/@Ccy".into(),
-            context: "mt940_to_camt053 entry currency".into(),
-        });
-    }
-
-    // MT940 debit/credit marks: `RC` reverses a credit (net debit) and `RD`
-    // reverses a debit (net credit). Both set RvslInd so the reversal is not
-    // lost.
     let (cdt_dbt_ind, rvsl_ind) = match sl.dc_mark.as_str() {
         "C" => (camt053::CreditDebitCode::Crdt, None),
         "D" => (camt053::CreditDebitCode::Dbit, None),
@@ -493,24 +509,9 @@ mod tests {
         // a schema-invalid empty Ccy on each entry.
         mt940.opening_balance.currency.clear();
 
-        let result = mt940_to_camt053(&mt940, "MSG001", "2023-06-15T10:00:00").unwrap();
-        // The opening balance itself is built first (with an empty Ccy
-        // on the balance amount, which is a separate issue not in scope
-        // here); the entry-build path is what should refuse and warn.
-        let stmt = &result.message.bk_to_cstmr_stmt.stmt[0];
+        let error = mt940_to_camt053(&mt940, "MSG001", "2023-06-15T10:00:00").unwrap_err();
         assert!(
-            stmt.ntry.is_empty(),
-            "all entries should have been rejected; got {} entries",
-            stmt.ntry.len()
-        );
-        assert!(
-            result
-                .warnings
-                .warnings
-                .iter()
-                .any(|w| w.field == ":61:" && w.message.contains("Bal[OPBD]/Amt/@Ccy")),
-            "expected a :61: warning citing the missing opening-balance currency, got: {:?}",
-            result.warnings.warnings
+            matches!(error, TranslationError::MissingField { field, .. } if field == "Bal[OPBD]/Amt/@Ccy")
         );
     }
 }

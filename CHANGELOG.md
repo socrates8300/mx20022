@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking changes and migration to 0.4.0
+
+- Custom `IsoMessage` implementations must return their schema namespace from
+  `fn xml_namespace(&self) -> &'static str`. For `pacs.008.001.13`, return
+  `"urn:iso:std:iso:20022:tech:xsd:pacs.008.001.13"`.
+- `format_mt_message` now returns `Result<String, TranslationError>`.
+  Use `let text = format_mt_message("103", sender, receiver, &fields)?;`.
+  Supply eight or eleven characters for each Business Identifier Code (BIC).
+- Set `account_with_institution: None` in `Mt202` literals without field 57.
+  Supply `Some(party)` when the message carries that institution.
+- Code generator clients constructing `FieldDef` must set `min_occurs` from
+  the schema. Use zero for optional elements and one for required elements.
+- The downstream compile check lives in `crates/mx20022-translate/tests/public_api.rs`.
+
 ### Added
 
 - Added `mx20022_parse::de::document_xml`, which returns the complete payload
@@ -16,13 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Moved CI from GitHub Actions to Walden CI. The repo now carries the
-  tenant interface v5 (`ci-walden/interface.json` plus the generated
-  `ci-walden/tenant.sh`) and a push to a watched branch posts a
-  `ci-walden/full-pipeline` commit status. The declared entry runs the same
-  commands as `just ci` minus `cargo deny`, which the runner image does not
-  provide: format check, `cargo check`, `cargo clippy -D warnings`,
-  `cargo test`, and rustdoc with `-D warnings`.
+- Updated `serde`, `serde_core` and `serde_derive` from the withdrawn
+  1.0.229 release to 1.0.230.
+- Walden continuous integration now runs the checks in `verify.json`.
+  Run `bash ci-walden/desk.sh verify` locally. Pushes to the default branch
+  and `ci/*` request a GitHub check run from Walden.
 - Raised the declared minimum supported Rust version from 1.79 to 1.86 and
   updated `quick-xml` from 0.41 to 0.42. The new release ships an edition-2024
   manifest, so Cargo 1.86 or newer is required to parse it. The port drops the
@@ -43,11 +55,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Unicode scalar values. Parse or required-field failures report one
   `SCHEME_PARSE` finding at `/Document`; independent raw findings are preserved
   alongside extraction, namespace-routing, and deserialization failures.
-- CLI generic IBAN, BIC, LEI, currency, and date checks use command-private XML
-  extraction helpers; scheme validation invokes `SchemeValidator::validate`
-  once.
+- Validation and translation now select the same namespaced message.
+  Generic checks skip opaque supplementary content. Validation reports
+  `SCHEMA_UNSUPPORTED` when a message version has no generated model.
+- Advertised scheme types without field rules return `SCHEME_NO_RULES`
+  alongside any independent raw findings.
 
 ### Fixed
+
+- Statement translation rejects mixed currencies and incomplete entries.
+  It preserves interim balances, forward balances and page numbers.
+- Payment translation preserves agent accounts, customer identifiers and
+  reporting lines. Rates use decimal commas on the wire and decimal points in XML.
+- Generated checks now enforce decimal syntax, inclusive bounds, calendar
+  dates and repeated element counts. Creation timestamps accept optional time zones.
 
 - `mx20022-cli validate` now reads the complete XML stream before reporting a
   valid message type, so malformed or truncated XML without `--scheme` prints

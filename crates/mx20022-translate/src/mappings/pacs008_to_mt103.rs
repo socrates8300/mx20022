@@ -7,7 +7,7 @@ use crate::mappings::{
     error::{TranslationError, TranslationResult, TranslationWarnings},
     helpers::{
         code_to_charges, format_mt_message, format_swift_amount, is_valid_bic, iso_date_to_yymmdd,
-        swift_text,
+        party_field, swift_text,
     },
 };
 
@@ -86,33 +86,55 @@ pub fn pacs008_to_mt103(
 
     // :36: exchange rate (optional)
     if let Some(rate) = &tx.xchg_rate {
-        fields.push(("36".into(), swift_text("36", &rate.0, &mut warnings)?));
+        fields.push(("36".into(), format_swift_amount(&rate.0)?));
     }
 
-    // :50K: ordering customer (Dbtr + DbtrAcct)
-    let ordering_party = build_party_field(&tx.dbtr, tx.dbtr_acct.as_ref(), "50K", &mut warnings)?;
-    fields.push(("50K".into(), ordering_party));
+    // Sender/receiver BICs are required for the MT application header.
+    // A bank name is not a SWIFT address; absence of a usable BICFI is a
+    // translation error.
+    let sender_bic =
+        extract_bic_from_fi(&tx.dbtr_agt).ok_or_else(|| TranslationError::MissingField {
+            field: "DbtrAgt/FinInstnId/BICFI".into(),
+            context: "pacs008_to_mt103 (block 1 sender)".into(),
+        })?;
+    let receiver_bic =
+        extract_bic_from_fi(&tx.cdtr_agt).ok_or_else(|| TranslationError::MissingField {
+            field: "CdtrAgt/FinInstnId/BICFI".into(),
+            context: "pacs008_to_mt103 (block 2 receiver)".into(),
+        })?;
 
-    // :52a: ordering institution (DbtrAgt)
-    if let Some(f) = agent_field(&tx.dbtr_agt, "52A", "52D", &mut warnings)? {
-        fields.push(f);
+    fields.push(customer_field(
+        &tx.dbtr,
+        tx.dbtr_acct.as_ref(),
+        "50K",
+        &mut warnings,
+    )?);
+    fields.push(agent_field(
+        &tx.dbtr_agt,
+        tx.dbtr_agt_acct.as_ref(),
+        "52D",
+        &mut warnings,
+    )?);
+    if let Some(agent) = &tx.intrmy_agt1 {
+        fields.push(agent_field(
+            agent,
+            tx.intrmy_agt1acct.as_ref(),
+            "56D",
+            &mut warnings,
+        )?);
     }
-
-    // :56a: intermediary (IntrmyAgt1)
-    if let Some(intrmy) = &tx.intrmy_agt1 {
-        if let Some(f) = agent_field(intrmy, "56A", "56D", &mut warnings)? {
-            fields.push(f);
-        }
-    }
-
-    // :57a: account with institution (CdtrAgt)
-    if let Some(f) = agent_field(&tx.cdtr_agt, "57A", "57D", &mut warnings)? {
-        fields.push(f);
-    }
-
-    // :59: beneficiary (Cdtr + CdtrAcct)
-    let beneficiary = build_party_field(&tx.cdtr, tx.cdtr_acct.as_ref(), "59", &mut warnings)?;
-    fields.push(("59".into(), beneficiary));
+    fields.push(agent_field(
+        &tx.cdtr_agt,
+        tx.cdtr_agt_acct.as_ref(),
+        "57D",
+        &mut warnings,
+    )?);
+    fields.push(customer_field(
+        &tx.cdtr,
+        tx.cdtr_acct.as_ref(),
+        "59",
+        &mut warnings,
+    )?);
 
     // :70: remittance info (optional). Wrap to MT 4×35 budget; on
     // overflow, emit the truncation and warn so callers can detect
@@ -150,31 +172,20 @@ pub fn pacs008_to_mt103(
     fields.push(("71A".into(), charge_bearer.into()));
 
     // :77B: regulatory reporting (optional)
-    let reg_lines: Vec<&str> = tx
-        .rgltry_rptg
-        .iter()
-        .flat_map(|r| &r.dtls)
-        .flat_map(|d| &d.inf)
-        .map(|t| t.0.as_str())
-        .collect();
+    let mut reg_lines = Vec::new();
+    for report in &tx.rgltry_rptg {
+        for detail in &report.dtls {
+            for line in &detail.inf {
+                reg_lines.push(line.0.as_str());
+            }
+        }
+    }
     if !reg_lines.is_empty() {
-        let text = swift_text("77B", &reg_lines.join("\n"), &mut warnings)?;
+        super::helpers::check_reporting_lines(&reg_lines)?;
+        let reporting = reg_lines.join("\n");
+        let text = swift_text("77B", &reporting, &mut warnings)?;
         fields.push(("77B".into(), text));
     }
-
-    // Sender/receiver BICs are required for the MT application header.
-    // A bank name is not a SWIFT address; absence of a usable BICFI is a
-    // translation error.
-    let sender_bic =
-        extract_bic_from_fi(&tx.dbtr_agt).ok_or_else(|| TranslationError::MissingField {
-            field: "DbtrAgt/FinInstnId/BICFI".into(),
-            context: "pacs008_to_mt103 (block 1 sender)".into(),
-        })?;
-    let receiver_bic =
-        extract_bic_from_fi(&tx.cdtr_agt).ok_or_else(|| TranslationError::MissingField {
-            field: "CdtrAgt/FinInstnId/BICFI".into(),
-            context: "pacs008_to_mt103 (block 2 receiver)".into(),
-        })?;
 
     let mt_text = format_mt_message("103", &sender_bic, &receiver_bic, &fields)?;
 
@@ -184,155 +195,56 @@ pub fn pacs008_to_mt103(
     })
 }
 
-/// Build an MT party field value from a `PartyIdentification272` and optional
-/// `CashAccount40`.
-///
-/// Format:
-/// ```text
-/// /IBAN_OR_ACCOUNT   (if account present, on its own line)
-/// PARTY NAME         (wrapped onto remaining lines, MT 4x35 budget)
-/// ADDRESS LINES      (from PstlAdr/AdrLine, truncated to 35 chars)
-/// ```
-///
-/// The MT :50K: / :59: party fields are limited to 4 lines of 35
-/// characters. Anything that does not fit is dropped and a warning is
-/// recorded against `field_tag`.
-///
-/// # Errors
-///
-/// Returns [`TranslationError::InvalidFieldValue`] when party text cannot be
-/// represented safely in SWIFT FIN.
-fn build_party_field(
+fn customer_field(
     party: &pacs008::PartyIdentification272,
-    acct: Option<&pacs008::CashAccount40>,
-    field_tag: &str,
+    account: Option<&pacs008::CashAccount40>,
+    tag: &str,
     warnings: &mut TranslationWarnings,
-) -> Result<String, TranslationError> {
-    let mut lines: Vec<String> = Vec::new();
-
-    if let Some(a) = acct {
-        if let Some(id) = &a.id {
-            let acct_line = match &id.inner {
-                pacs008::AccountIdentification4Choice::IBAN(iban) => format!("/{}", iban.0),
-                pacs008::AccountIdentification4Choice::Othr(othr) => format!("/{}", othr.id.0),
-            };
-            let acct_line = swift_text(field_tag, &acct_line, warnings)?;
-            if acct_line.len() > MT_LINE_LEN {
-                warnings.add(
-                    format!(":{field_tag}:"),
-                    format!(
-                        "account line truncated: {} chars over the MT {}-char limit",
-                        acct_line.len() - MT_LINE_LEN,
-                        MT_LINE_LEN
-                    ),
-                );
-                lines.push(acct_line[..MT_LINE_LEN].to_string());
-            } else {
-                lines.push(acct_line);
-            }
-        }
-    }
-
-    // Address lines from PstlAdr/AdrLine, each capped at 35 characters.
-    let mut adr_lines: Vec<String> = Vec::new();
-    if let Some(adr) = &party.pstl_adr {
-        for line in &adr.adr_line {
-            let text = swift_text(field_tag, &line.0, warnings)?;
-            if text.len() > MT_LINE_LEN {
-                warnings.add(
-                    format!(":{field_tag}:"),
-                    format!(
-                        "address line truncated: {} chars over the MT {}-char limit",
-                        text.len() - MT_LINE_LEN,
-                        MT_LINE_LEN
-                    ),
-                );
-                adr_lines.push(text[..MT_LINE_LEN].to_string());
-            } else {
-                adr_lines.push(text);
-            }
-        }
-    }
-
-    let remaining = MT_PARTY_MAX_LINES.saturating_sub(lines.len());
-    let name_budget = remaining.saturating_sub(adr_lines.len());
-    if let Some(nm) = &party.nm {
-        let nm_text = swift_text(field_tag, &nm.0, warnings)?;
-        if name_budget == 0 {
-            warnings.add(
-                format!(":{field_tag}:"),
-                "party name dropped: no MT lines remain after the account and address lines"
-                    .to_string(),
-            );
-        } else {
-            let wrapped = match wrap_lines(&nm_text, MT_LINE_LEN, name_budget) {
-                Ok(l) => l,
-                Err(e) => {
-                    warnings.add(
-                        format!(":{field_tag}:"),
-                        format!(
-                            "party name truncated: {} chars dropped (max {}x{})",
-                            e.overflow_chars, name_budget, MT_LINE_LEN
-                        ),
-                    );
-                    e.truncated
-                }
-            };
-            lines.extend(wrapped);
-        }
-    }
-
-    let adr_budget = MT_PARTY_MAX_LINES.saturating_sub(lines.len());
-    if adr_lines.len() > adr_budget {
-        warnings.add(
-            format!(":{field_tag}:"),
-            format!(
-                "address lines dropped: {} of {} do not fit the MT {}-line budget",
-                adr_lines.len() - adr_budget,
-                adr_lines.len(),
-                MT_PARTY_MAX_LINES
-            ),
-        );
-    }
-    lines.extend(adr_lines.into_iter().take(adr_budget));
-
-    Ok(lines.join("\n"))
+) -> Result<(String, String), TranslationError> {
+    let bic = party.id.as_ref().and_then(|id| match &id.inner {
+        pacs008::Party52Choice::OrgId(org) => org.any_bic.as_ref().map(|b| b.0.as_str()),
+        pacs008::Party52Choice::PrvtId(_) => None,
+    });
+    party_field(
+        tag,
+        bic,
+        account_id(account),
+        party.nm.as_ref().map(|n| n.0.as_str()),
+        party
+            .pstl_adr
+            .iter()
+            .flat_map(|a| &a.adr_line)
+            .map(|l| l.0.as_str()),
+        warnings,
+    )
 }
 
-/// Build an agent field (`:52a:`, `:56a:`, `:57a:`) from a financial
-/// institution identification.
-///
-/// A valid `BICFI` produces the option-A field; a name-only identification
-/// produces the option-D field with the name wrapped to the MT 4×35 budget.
-/// Returns `None` when the agent carries neither.
+fn account_id(account: Option<&pacs008::CashAccount40>) -> Option<&str> {
+    let id = account?.id.as_ref()?;
+    Some(match &id.inner {
+        pacs008::AccountIdentification4Choice::IBAN(iban) => &iban.0,
+        pacs008::AccountIdentification4Choice::Othr(other) => &other.id.0,
+    })
+}
+
 fn agent_field(
-    fi: &pacs008::BranchAndFinancialInstitutionIdentification8,
-    tag_a: &str,
-    tag_d: &str,
+    agent: &pacs008::BranchAndFinancialInstitutionIdentification8,
+    account: Option<&pacs008::CashAccount40>,
+    tag: &str,
     warnings: &mut TranslationWarnings,
-) -> Result<Option<(String, String)>, TranslationError> {
-    if let Some(bic) = extract_bic_from_fi(fi) {
-        let bic = swift_text(tag_a, &bic, warnings)?;
-        return Ok(Some((tag_a.to_string(), bic)));
-    }
-    if let Some(nm) = &fi.fin_instn_id.nm {
-        let text = swift_text(tag_d, &nm.0, warnings)?;
-        let wrapped = match wrap_lines(&text, MT_LINE_LEN, MT_PARTY_MAX_LINES) {
-            Ok(lines) => lines,
-            Err(e) => {
-                warnings.add(
-                    format!(":{tag_d}:"),
-                    format!(
-                        "agent name truncated: {} chars dropped (max {}x{})",
-                        e.overflow_chars, MT_PARTY_MAX_LINES, MT_LINE_LEN
-                    ),
-                );
-                e.truncated
-            }
-        };
-        return Ok(Some((tag_d.to_string(), wrapped.join("\n"))));
-    }
-    Ok(None)
+) -> Result<(String, String), TranslationError> {
+    let fi = &agent.fin_instn_id;
+    party_field(
+        tag,
+        fi.bicfi.as_ref().map(|b| b.0.as_str()),
+        account_id(account),
+        fi.nm.as_ref().map(|n| n.0.as_str()),
+        fi.pstl_adr
+            .iter()
+            .flat_map(|a| &a.adr_line)
+            .map(|l| l.0.as_str()),
+        warnings,
+    )
 }
 
 /// Extract a usable BIC from a `BranchAndFinancialInstitutionIdentification8`.
@@ -523,7 +435,7 @@ JANE SMITH
 
         let result = pacs008_to_mt103(&doc).unwrap();
         assert!(
-            result.message.contains(":36:1.1"),
+            result.message.contains(":36:1,1"),
             "result: {}",
             result.message
         );

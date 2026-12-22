@@ -103,7 +103,7 @@ pub trait SchemeValidator: Send + Sync {
     ///
     /// The built-in schemes only implement field rules for `pacs.008`
     /// (typed for `.001.13`, version-neutral for older versions). Other
-    /// supported types receive envelope-level raw checks only. Callers use
+    /// supported types receive raw checks and `SCHEME_NO_RULES`. Callers use
     /// this to refuse a false "OK" when a scheme cannot actually check the
     /// message's fields.
     fn has_field_rules(&self, message_type: &str) -> bool {
@@ -161,11 +161,19 @@ where
         return ValidationResult::default();
     }
 
-    if caller_short_type != "pacs.008" {
-        return raw_prepass(xml, &caller_short_type);
-    }
-
     let mut result = raw_prepass(xml, &caller_short_type);
+    if !validator.has_field_rules(caller_message_type) {
+        result.errors.push(ValidationError::new(
+            "/Document",
+            Severity::Error,
+            "SCHEME_NO_RULES",
+            format!(
+                "{} has no field rules for {caller_message_type}",
+                validator.name()
+            ),
+        ));
+        return result;
+    }
     let document_xml = match mx20022_parse::de::document_xml(xml) {
         Ok(document) => document,
         Err(error) => return with_scheme_parse(result, &error),
@@ -202,11 +210,7 @@ where
         return result;
     }
 
-    let typed_xml = match mx20022_parse::de::strip_opaque_envelopes(document_xml) {
-        Ok(document) => document,
-        Err(error) => return with_scheme_parse(result, &error),
-    };
-    let document: pacs_008_001_13::Document = match mx20022_parse::de::from_str(&typed_xml) {
+    let document: pacs_008_001_13::Document = match mx20022_parse::de::from_str(document_xml) {
         Ok(document) => document,
         Err(error) => return with_scheme_parse(result, &error),
     };

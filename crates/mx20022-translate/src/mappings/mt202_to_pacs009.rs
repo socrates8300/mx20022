@@ -86,6 +86,12 @@ pub fn mt202_to_pacs009(
     // ------------------------------------------------------------------
     let cdtr = party_info_to_fi6(&mt202.beneficiary_institution);
 
+    let agent_account = |party: &Option<PartyInfo>| {
+        party
+            .as_ref()
+            .and_then(|p| p.account.as_ref())
+            .and_then(account_to_cash_account)
+    };
     // :58A: account line → CdtrAcct
     let cdtr_acct = mt202
         .beneficiary_institution
@@ -131,18 +137,18 @@ pub fn mt202_to_pacs009(
         instg_agt: None,
         instd_agt: None,
         intrmy_agt1,
-        intrmy_agt1acct: None,
+        intrmy_agt1acct: agent_account(&mt202.intermediary),
         intrmy_agt2: None,
         intrmy_agt2acct: None,
         intrmy_agt3: None,
         intrmy_agt3acct: None,
         ultmt_dbtr: None,
         dbtr,
-        dbtr_acct: None,
+        dbtr_acct: agent_account(&mt202.ordering_institution),
         dbtr_agt: None,
         dbtr_agt_acct: None,
         cdtr_agt,
-        cdtr_agt_acct: None,
+        cdtr_agt_acct: agent_account(&mt202.account_with_institution),
         cdtr,
         cdtr_acct,
         ultmt_cdtr: None,
@@ -194,7 +200,21 @@ fn party_info_to_fi6(party: &PartyInfo) -> pacs009::BranchAndFinancialInstitutio
             clr_sys_mmb_id: None,
             lei: None,
             nm,
-            pstl_adr: None,
+            pstl_adr: if party.address_lines.is_empty() {
+                None
+            } else {
+                pacs009::PostalAddress24::builder()
+                    .adr_line(
+                        party
+                            .address_lines
+                            .iter()
+                            .cloned()
+                            .map(pacs009::Max70Text)
+                            .collect(),
+                    )
+                    .build()
+                    .ok()
+            },
             othr: None,
         },
         brnch_id: None,

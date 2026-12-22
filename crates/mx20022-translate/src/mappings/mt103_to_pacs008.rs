@@ -158,30 +158,28 @@ pub fn mt103_to_pacs008(
     // ------------------------------------------------------------------
     // RgltryRptg (:77B:)
     // ------------------------------------------------------------------
-    let rgltry_rptg = mt103
-        .regulatory_reporting
-        .as_ref()
-        .map(|text| {
-            let inf: Vec<pacs008::Max35Text> = text
-                .chars()
-                .collect::<Vec<_>>()
-                .chunks(35)
-                .map(|c| pacs008::Max35Text(c.iter().collect()))
-                .collect();
-            vec![pacs008::RegulatoryReporting3 {
-                dbt_cdt_rptg_ind: None,
-                authrty: None,
-                dtls: vec![pacs008::StructuredRegulatoryReporting3 {
-                    tp: None,
-                    dt: None,
-                    ctry: None,
-                    cd: None,
-                    amt: None,
-                    inf,
-                }],
-            }]
-        })
-        .unwrap_or_default();
+    let rgltry_rptg = if let Some(text) = &mt103.regulatory_reporting {
+        let lines: Vec<_> = text.lines().collect();
+        super::helpers::check_reporting_lines(&lines)?;
+        let inf = lines
+            .into_iter()
+            .map(|line| pacs008::Max35Text(line.to_owned()))
+            .collect();
+        vec![pacs008::RegulatoryReporting3 {
+            dbt_cdt_rptg_ind: None,
+            authrty: None,
+            dtls: vec![pacs008::StructuredRegulatoryReporting3 {
+                tp: None,
+                dt: None,
+                ctry: None,
+                cd: None,
+                amt: None,
+                inf,
+            }],
+        }]
+    } else {
+        vec![]
+    };
 
     // ------------------------------------------------------------------
     // Agent accounts (:52A: / :57A: account lines)
@@ -241,7 +239,11 @@ pub fn mt103_to_pacs008(
         instg_agt: None,
         instd_agt: None,
         intrmy_agt1,
-        intrmy_agt1acct: None,
+        intrmy_agt1acct: mt103
+            .intermediary
+            .as_ref()
+            .and_then(|p| p.account.as_ref())
+            .and_then(account_to_cash_account),
         intrmy_agt2: None,
         intrmy_agt2acct: None,
         intrmy_agt3: None,
@@ -401,7 +403,7 @@ JANE SMITH
 
     #[test]
     fn account_with_institution_bic_maps_to_cdtr_agt_bicfi() {
-        let raw = MT103_RAW.replace(":71A:SHA", ":57A:/12345678\nBANKDEFFXXXX\n:71A:SHA");
+        let raw = MT103_RAW.replace(":71A:SHA", ":57A:/12345678\nBANKDEFFXXX\n:71A:SHA");
         let msg = parse(&raw).unwrap();
         let mt103 = parse_mt103(&msg.block4).unwrap();
         let result = mt103_to_pacs008(&mt103, "MSG007", "2023-06-15T10:00:00").unwrap();
@@ -412,7 +414,7 @@ JANE SMITH
                 .bicfi
                 .as_ref()
                 .map(|b| b.0.as_str()),
-            Some("BANKDEFFXXXX")
+            Some("BANKDEFFXXX")
         );
         assert!(tx.cdtr_agt.fin_instn_id.nm.is_none());
         let acct = tx.cdtr_agt_acct.as_ref().expect(":57A: account mapped");

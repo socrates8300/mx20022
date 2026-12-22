@@ -556,9 +556,71 @@ impl From<ExternalPersonIdentification1Code> for String {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct ISODate(pub String);
+impl TryFrom<String> for ISODate {
+    type Error = crate::common::validate::ConstraintError;
+    #[allow(clippy::unreadable_literal)]
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        {
+            let value: &str = &value;
+            {
+                let violated = crate::common::datetime::validate_iso_date(value).is_err();
+                if violated {
+                    return Err(crate::common::validate::ConstraintError {
+                        kind: crate::common::validate::ConstraintKind::Pattern,
+                        message: "invalid calendar date".to_string(),
+                    });
+                }
+            }
+        }
+        Ok(Self(value))
+    }
+}
+impl ISODate {
+    /// Construct a validated instance, checking all XSD constraints.
+    #[allow(clippy::unreadable_literal)]
+    pub fn new(value: impl Into<String>) -> Result<Self, crate::common::validate::ConstraintError> {
+        Self::try_from(value.into())
+    }
+}
+impl From<ISODate> for String {
+    fn from(v: ISODate) -> Self {
+        v.0
+    }
+}
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct ISODateTime(pub String);
+impl TryFrom<String> for ISODateTime {
+    type Error = crate::common::validate::ConstraintError;
+    #[allow(clippy::unreadable_literal)]
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        {
+            let value: &str = &value;
+            {
+                let violated = crate::common::datetime::validate_iso_datetime(value).is_err();
+                if violated {
+                    return Err(crate::common::validate::ConstraintError {
+                        kind: crate::common::validate::ConstraintKind::Pattern,
+                        message: "invalid timestamp".to_string(),
+                    });
+                }
+            }
+        }
+        Ok(Self(value))
+    }
+}
+impl ISODateTime {
+    /// Construct a validated instance, checking all XSD constraints.
+    #[allow(clippy::unreadable_literal)]
+    pub fn new(value: impl Into<String>) -> Result<Self, crate::common::validate::ConstraintError> {
+        Self::try_from(value.into())
+    }
+}
+impl From<ISODateTime> for String {
+    fn from(v: ISODateTime) -> Self {
+        v.0
+    }
+}
 /// Pattern: `[A-Z0-9]{18,18}[0-9]{2,2}`
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
@@ -3711,19 +3773,43 @@ impl crate::common::validate::Validatable for ExternalPersonIdentification1Code 
     }
 }
 impl crate::common::validate::Validatable for ISODate {
+    #[allow(clippy::unreadable_literal)]
     fn validate_constraints(
         &self,
-        _path: &str,
-        _violations: &mut Vec<crate::common::validate::ConstraintViolation>,
+        path: &str,
+        violations: &mut Vec<crate::common::validate::ConstraintViolation>,
     ) {
+        {
+            let value: &str = &self.0;
+            let violated = crate::common::datetime::validate_iso_date(value).is_err();
+            if violated {
+                violations.push(crate::common::validate::ConstraintViolation {
+                    path: path.to_string(),
+                    message: "invalid calendar date".to_string(),
+                    kind: crate::common::validate::ConstraintKind::Pattern,
+                });
+            }
+        }
     }
 }
 impl crate::common::validate::Validatable for ISODateTime {
+    #[allow(clippy::unreadable_literal)]
     fn validate_constraints(
         &self,
-        _path: &str,
-        _violations: &mut Vec<crate::common::validate::ConstraintViolation>,
+        path: &str,
+        violations: &mut Vec<crate::common::validate::ConstraintViolation>,
     ) {
+        {
+            let value: &str = &self.0;
+            let violated = crate::common::datetime::validate_iso_datetime(value).is_err();
+            if violated {
+                violations.push(crate::common::validate::ConstraintViolation {
+                    path: path.to_string(),
+                    message: "invalid timestamp".to_string(),
+                    kind: crate::common::validate::ConstraintKind::Pattern,
+                });
+            }
+        }
     }
 }
 impl crate::common::validate::Validatable for LEIIdentifier {
@@ -5579,6 +5665,14 @@ impl crate::common::validate::Validatable for PostalAddress27 {
                 }
             }
         }
+        crate::common::validate::check_occurrences(
+            path,
+            "AdrLine",
+            self.adr_line.len(),
+            0usize,
+            7usize,
+            violations,
+        );
         for (idx, elem) in self.adr_line.iter().enumerate() {
             let snap = violations.len();
             elem.validate_constraints("", violations);

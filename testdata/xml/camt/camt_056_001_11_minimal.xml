@@ -19,5 +19,10 @@
       </Assgne>
       <CreDtTm>2024-01-01T12:00:00Z</CreDtTm>
     </Assgnmt>
+    <Undrlyg>
+      <TxInf>
+        <OrgnlEndToEndId>E2E-20240101-001</OrgnlEndToEndId>
+      </TxInf>
+    </Undrlyg>
   </FIToFIPmtCxlReq>
 </Document>

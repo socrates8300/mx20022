@@ -256,6 +256,7 @@ mod tests {
             xml_name: xml_name.to_owned(),
             rust_name: rust_name.to_owned(),
             type_ref,
+            min_occurs: u32::from(cardinality == Cardinality::Required),
             cardinality,
         }
     }

@@ -3,7 +3,7 @@
 use crate::mt::error::MtError;
 use crate::mt::types::Block4;
 
-use super::common::{parse_32a, parse_party_field, require_field, PartyInfo};
+use super::common::{checked_party_field, parse_32a, require_field, PartyInfo};
 
 // ---------------------------------------------------------------------------
 // Parsed representation
@@ -64,7 +64,8 @@ pub fn parse_mt202(block4: &Block4) -> Result<Mt202, MtError> {
         .fields
         .iter()
         .find(|f| f.tag == "58A" || f.tag == "58D")
-        .map(|f| parse_party_field(&f.tag, &f.value))
+        .map(|f| checked_party_field(&f.tag, &f.value))
+        .transpose()?
         .ok_or_else(|| MtError::MissingField {
             tag: "58A/D".into(),
             message_type: mt.into(),
@@ -74,7 +75,8 @@ pub fn parse_mt202(block4: &Block4) -> Result<Mt202, MtError> {
         .fields
         .iter()
         .find(|f| f.tag == "57A" || f.tag == "57B" || f.tag == "57D")
-        .map(|f| parse_party_field(&f.tag, &f.value));
+        .map(|f| checked_party_field(&f.tag, &f.value))
+        .transpose()?;
 
     // Optional
     let time_indication = block4.get("13C").map(|f| f.value.clone());
@@ -83,25 +85,29 @@ pub fn parse_mt202(block4: &Block4) -> Result<Mt202, MtError> {
         .fields
         .iter()
         .find(|f| f.tag == "52A" || f.tag == "52D")
-        .map(|f| parse_party_field(&f.tag, &f.value));
+        .map(|f| checked_party_field(&f.tag, &f.value))
+        .transpose()?;
 
     let senders_correspondent = block4
         .fields
         .iter()
         .find(|f| f.tag == "53A" || f.tag == "53B" || f.tag == "53D")
-        .map(|f| parse_party_field(&f.tag, &f.value));
+        .map(|f| checked_party_field(&f.tag, &f.value))
+        .transpose()?;
 
     let receivers_correspondent = block4
         .fields
         .iter()
         .find(|f| f.tag == "54A" || f.tag == "54B" || f.tag == "54D")
-        .map(|f| parse_party_field(&f.tag, &f.value));
+        .map(|f| checked_party_field(&f.tag, &f.value))
+        .transpose()?;
 
     let intermediary = block4
         .fields
         .iter()
         .find(|f| f.tag == "56A" || f.tag == "56D")
-        .map(|f| parse_party_field(&f.tag, &f.value));
+        .map(|f| checked_party_field(&f.tag, &f.value))
+        .transpose()?;
 
     let sender_to_receiver_info = block4.get("72").map(|f| f.value.clone());
 

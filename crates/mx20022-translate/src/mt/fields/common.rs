@@ -89,25 +89,30 @@ pub fn parse_amount(s: &str) -> Result<Amount, MtError> {
         });
     }
 
-    let raw_amount = &s[3..];
-    if raw_amount.is_empty()
-        || !raw_amount.bytes().all(|b| b.is_ascii_digit() || b == b',')
-        || raw_amount.matches(',').count() > 1
-        || raw_amount.starts_with(',')
-    {
-        return Err(MtError::InvalidFieldValue {
-            tag: "amount".into(),
-            detail: format!("invalid SWIFT amount '{raw_amount}'"),
-        });
-    }
-    let mut value = raw_amount.replace(',', ".");
-    // SWIFT allows a trailing comma with no decimals ("1000,"); normalise
-    // to a plain integer string.
-    if value.ends_with('.') {
-        value.pop();
-    }
-
+    let value = parse_decimal(&s[3..], "amount")?;
     Ok(Amount { currency, value })
+}
+
+/// Parse a SWIFT decimal, including the mandatory comma for whole amounts.
+pub(super) fn parse_decimal(raw: &str, tag: &str) -> Result<String, MtError> {
+    let invalid = || MtError::InvalidFieldValue {
+        tag: tag.into(),
+        detail: format!("invalid SWIFT decimal '{raw}'"),
+    };
+    let (whole, fraction) = raw.split_once(',').ok_or_else(invalid)?;
+    if whole.is_empty()
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    Ok(if fraction.is_empty() {
+        whole.to_owned()
+    } else {
+        format!("{whole}.{fraction}")
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -147,12 +152,8 @@ pub fn parse_date_yymmdd(s: &str) -> Result<String, MtError> {
     }
 
     let yy: u32 = s[..2].parse().expect("checked: string is 6 ASCII digits");
-    let mm = &s[2..4];
-    let dd = &s[4..6];
-    let century = if yy >= 80 { 1900u32 } else { 2000u32 };
-    let year = century + yy;
-
-    Ok(format!("{year:04}-{mm}-{dd}"))
+    let century = if yy >= 80 { 1900 } else { 2000 };
+    parse_date_mmdd(century + yy, &s[2..])
 }
 
 /// Convert a SWIFT four-digit month-day (`MMDD`) into a full ISO 8601 date
@@ -166,7 +167,14 @@ pub fn parse_date_mmdd(year: u32, s: &str) -> Result<String, MtError> {
     }
     let mm = &s[..2];
     let dd = &s[2..4];
-    Ok(format!("{year:04}-{mm}-{dd}"))
+    let date = format!("{year:04}-{mm}-{dd}");
+    mx20022_model::common::datetime::validate_iso_date(&date).map_err(|detail| {
+        MtError::InvalidFieldValue {
+            tag: "date".into(),
+            detail,
+        }
+    })?;
+    Ok(date)
 }
 
 // ---------------------------------------------------------------------------
@@ -252,7 +260,7 @@ pub fn is_valid_iban(s: &str) -> bool {
         if byte.is_ascii_digit() {
             remainder = (remainder * 10 + u32::from(byte - b'0')) % 97;
         } else {
-            remainder = (remainder * 100 + u32::from(byte - b'A') + 10) % 97;
+            remainder = (remainder * 100 + u32::from(byte.to_ascii_uppercase() - b'A') + 10) % 97;
         }
     }
     remainder == 1
@@ -266,41 +274,22 @@ pub fn is_valid_iban(s: &str) -> bool {
 ///
 /// The first line is examined for a leading `/` which signals an account
 /// identifier.  Subsequent lines are treated as name (first) then address.
-///
-/// # Panics
-///
-/// Does not panic in practice; the `expect` is unreachable after the
-/// `is_empty` guard above.
 pub fn parse_party_lines(lines: &[&str]) -> PartyInfo {
-    if lines.is_empty() {
+    let mut remaining = lines.iter().copied();
+    let Some(first) = remaining.next() else {
         return PartyInfo::default();
-    }
-
-    let mut iter = lines.iter().peekable();
-    let first = *iter.next().expect("checked: lines is non-empty");
-
-    let (account, name_from_first) = if first.starts_with('/') {
-        let acct = parse_account(first).ok();
-        (acct, None)
-    } else {
-        (None, Some(first.to_string()))
     };
 
-    // Collect remaining lines.
-    let mut remaining: Vec<String> = iter.map(|l| (*l).to_string()).collect();
-
-    let name = if let Some(n) = name_from_first {
-        Some(n)
-    } else if !remaining.is_empty() {
-        Some(remaining.remove(0))
+    let (account, name) = if first.starts_with('/') {
+        (parse_account(first).ok(), remaining.next())
     } else {
-        None
+        (None, Some(first))
     };
 
     PartyInfo {
         account,
-        name,
-        address_lines: remaining,
+        name: name.map(str::to_owned),
+        address_lines: remaining.map(str::to_owned).collect(),
     }
 }
 
@@ -326,23 +315,40 @@ pub fn parse_party_field(tag: &str, value: &str) -> PartyInfo {
 }
 
 /// Parse an option-A party value: `[/account]` line then a BIC line.
-fn parse_option_a_party(value: &str) -> PartyInfo {
-    let lines: Vec<&str> = value.lines().collect();
-
-    let mut account: Option<Account> = None;
-    let mut bic_index = 0usize;
-    if let Some(first) = lines.first() {
-        if first.starts_with('/') {
-            account = parse_account(first).ok();
-            bic_index = 1;
+pub(super) fn checked_party_field(tag: &str, value: &str) -> Result<PartyInfo, MtError> {
+    let party = parse_party_field(tag, value);
+    if tag.ends_with('A') {
+        let bic = party.account.as_ref().and_then(|a| a.bic.as_deref());
+        if !bic.is_some_and(crate::mappings::helpers::is_valid_bic)
+            || !party.address_lines.is_empty()
+        {
+            return Err(MtError::InvalidFieldValue {
+                tag: tag.into(),
+                detail: "option A requires one 8- or 11-character BIC after the optional account"
+                    .into(),
+            });
         }
     }
+    Ok(party)
+}
 
-    let bic = lines
-        .get(bic_index)
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .map(str::to_string);
+fn parse_option_a_party(value: &str) -> PartyInfo {
+    let mut lines = value.lines();
+    let Some(first) = lines.next() else {
+        return PartyInfo::default();
+    };
+    let (account, bank_line) = if first.starts_with('/') {
+        (parse_account(first).ok(), lines.next().unwrap_or_default())
+    } else {
+        (None, first)
+    };
+
+    let bank_code = bank_line.trim();
+    let bic = if bank_code.is_empty() {
+        None
+    } else {
+        Some(bank_code.to_owned())
+    };
 
     let account = match (account, bic) {
         (Some(mut acct), Some(bic)) => {
@@ -359,10 +365,7 @@ fn parse_option_a_party(value: &str) -> PartyInfo {
 
     // Option A has no address lines; keep any extras so mappings can warn
     // about them rather than silently dropping content.
-    let address_lines = lines
-        .get(bic_index + 1..)
-        .map(|ls| ls.iter().map(|l| (*l).to_string()).collect())
-        .unwrap_or_default();
+    let address_lines = lines.map(str::to_owned).collect();
 
     PartyInfo {
         account,

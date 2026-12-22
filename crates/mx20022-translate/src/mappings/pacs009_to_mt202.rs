@@ -3,17 +3,12 @@
 use mx20022_model::generated::pacs::pacs_009_001_10 as pacs009;
 
 use crate::mappings::{
-    charset::wrap_lines,
     error::{TranslationError, TranslationResult, TranslationWarnings},
     helpers::{
-        format_mt_message, format_swift_amount, is_valid_bic, iso_date_to_yymmdd, swift_text,
+        format_mt_message, format_swift_amount, is_valid_bic, iso_date_to_yymmdd, party_field,
+        swift_text,
     },
 };
-
-/// SWIFT MT line length budget for name/address fields.
-const MT_LINE_LEN: usize = 35;
-/// SWIFT MT max line count for option-D name fields.
-const MT_MAX_LINES: usize = 4;
 
 /// Translate a `pacs.009.001.10` `Document` to an MT202 message string.
 ///
@@ -73,32 +68,6 @@ pub fn pacs009_to_mt202(
         ("32A".into(), field_32a),
     ];
 
-    // :52a: ordering institution (Dbtr)
-    if let Some(f) = agent_field(&tx.dbtr, "52A", "52D", &mut warnings)? {
-        fields.push(f);
-    }
-
-    // :56a: intermediary (IntrmyAgt1)
-    if let Some(intrmy) = &tx.intrmy_agt1 {
-        if let Some(f) = agent_field(intrmy, "56A", "56D", &mut warnings)? {
-            fields.push(f);
-        }
-    }
-
-    // :57a: account with institution (CdtrAgt)
-    if let Some(cdtr_agt) = &tx.cdtr_agt {
-        if let Some(f) = agent_field(cdtr_agt, "57A", "57D", &mut warnings)? {
-            fields.push(f);
-        }
-    }
-
-    // :58a: beneficiary institution (Cdtr + CdtrAcct)
-    fields.push(beneficiary_field(
-        &tx.cdtr,
-        tx.cdtr_acct.as_ref(),
-        &mut warnings,
-    )?);
-
     // Sender/receiver BICs are required for the MT application header.
     // A bank name is not a SWIFT address; absence of a usable BICFI is a
     // translation error.
@@ -113,6 +82,35 @@ pub fn pacs009_to_mt202(
             context: "pacs009_to_mt202 (block 2 receiver)".into(),
         })?;
 
+    fields.push(agent_field(
+        &tx.dbtr,
+        tx.dbtr_acct.as_ref(),
+        "52D",
+        &mut warnings,
+    )?);
+    if let Some(agent) = &tx.intrmy_agt1 {
+        fields.push(agent_field(
+            agent,
+            tx.intrmy_agt1acct.as_ref(),
+            "56D",
+            &mut warnings,
+        )?);
+    }
+    if let Some(agent) = &tx.cdtr_agt {
+        fields.push(agent_field(
+            agent,
+            tx.cdtr_agt_acct.as_ref(),
+            "57D",
+            &mut warnings,
+        )?);
+    }
+    fields.push(agent_field(
+        &tx.cdtr,
+        tx.cdtr_acct.as_ref(),
+        "58D",
+        &mut warnings,
+    )?);
+
     let mt_text = format_mt_message("202", &sender_bic, &receiver_bic, &fields)?;
 
     Ok(TranslationResult {
@@ -121,80 +119,32 @@ pub fn pacs009_to_mt202(
     })
 }
 
-/// Build the `:58a:` beneficiary field.
-///
-/// A valid BIC produces `:58A:` (with the `CdtrAcct` account line when
-/// present); a name-only identification produces `:58D:`.
-fn beneficiary_field(
-    cdtr: &pacs009::BranchAndFinancialInstitutionIdentification6,
-    cdtr_acct: Option<&pacs009::CashAccount40>,
-    warnings: &mut TranslationWarnings,
-) -> Result<(String, String), TranslationError> {
-    if let Some(bic) = extract_bic_from_fi6(cdtr) {
-        let bic = swift_text("58A", &bic, warnings)?;
-        if let Some(id) = cdtr_acct.and_then(|a| a.id.as_ref()) {
-            let acct_line = match &id.inner {
-                pacs009::AccountIdentification4Choice::IBAN(iban) => format!("/{}", iban.0),
-                pacs009::AccountIdentification4Choice::Othr(othr) => format!("/{}", othr.id.0),
-            };
-            let acct_line = swift_text("58A", &acct_line, warnings)?;
-            return Ok(("58A".into(), format!("{acct_line}\n{bic}")));
-        }
-        return Ok(("58A".into(), bic));
-    }
-    if let Some(nm) = &cdtr.fin_instn_id.nm {
-        let text = swift_text("58D", &nm.0, warnings)?;
-        let wrapped = match wrap_lines(&text, MT_LINE_LEN, MT_MAX_LINES) {
-            Ok(lines) => lines,
-            Err(e) => {
-                warnings.add(
-                    ":58D:",
-                    format!(
-                        "beneficiary name truncated: {} chars dropped (max {}x{})",
-                        e.overflow_chars, MT_MAX_LINES, MT_LINE_LEN
-                    ),
-                );
-                e.truncated
-            }
-        };
-        return Ok(("58D".into(), wrapped.join("\n")));
-    }
-    Err(TranslationError::MissingField {
-        field: "Cdtr/FinInstnId/BICFI".into(),
-        context: "pacs009_to_mt202 (:58a: beneficiary)".into(),
+fn account_id(account: Option<&pacs009::CashAccount40>) -> Option<&str> {
+    let id = account?.id.as_ref()?;
+    Some(match &id.inner {
+        pacs009::AccountIdentification4Choice::IBAN(iban) => &iban.0,
+        pacs009::AccountIdentification4Choice::Othr(other) => &other.id.0,
     })
 }
 
-/// Build an agent field (`:52a:`, `:56a:`, `:57a:`) from a financial
-/// institution identification. BIC → option A; name → option D.
 fn agent_field(
-    fi: &pacs009::BranchAndFinancialInstitutionIdentification6,
-    tag_a: &str,
-    tag_d: &str,
+    agent: &pacs009::BranchAndFinancialInstitutionIdentification6,
+    account: Option<&pacs009::CashAccount40>,
+    tag: &str,
     warnings: &mut TranslationWarnings,
-) -> Result<Option<(String, String)>, TranslationError> {
-    if let Some(bic) = extract_bic_from_fi6(fi) {
-        let bic = swift_text(tag_a, &bic, warnings)?;
-        return Ok(Some((tag_a.to_string(), bic)));
-    }
-    if let Some(nm) = &fi.fin_instn_id.nm {
-        let text = swift_text(tag_d, &nm.0, warnings)?;
-        let wrapped = match wrap_lines(&text, MT_LINE_LEN, MT_MAX_LINES) {
-            Ok(lines) => lines,
-            Err(e) => {
-                warnings.add(
-                    format!(":{tag_d}:"),
-                    format!(
-                        "agent name truncated: {} chars dropped (max {}x{})",
-                        e.overflow_chars, MT_MAX_LINES, MT_LINE_LEN
-                    ),
-                );
-                e.truncated
-            }
-        };
-        return Ok(Some((tag_d.to_string(), wrapped.join("\n"))));
-    }
-    Ok(None)
+) -> Result<(String, String), TranslationError> {
+    let fi = &agent.fin_instn_id;
+    party_field(
+        tag,
+        fi.bicfi.as_ref().map(|b| b.0.as_str()),
+        account_id(account),
+        fi.nm.as_ref().map(|n| n.0.as_str()),
+        fi.pstl_adr
+            .iter()
+            .flat_map(|a| &a.adr_line)
+            .map(|l| l.0.as_str()),
+        warnings,
+    )
 }
 
 /// Extract a usable BIC. A bank name is never substituted for a SWIFT

@@ -3,7 +3,9 @@
 use crate::mt::error::MtError;
 use crate::mt::types::Block4;
 
-use super::common::{parse_32a, parse_amount, parse_party_field, require_field, Amount, PartyInfo};
+use super::common::{
+    checked_party_field, parse_32a, parse_amount, require_field, Amount, PartyInfo,
+};
 
 // ---------------------------------------------------------------------------
 // Parsed representation
@@ -84,7 +86,8 @@ pub fn parse_mt103(block4: &Block4) -> Result<Mt103, MtError> {
         .fields
         .iter()
         .find(|f| f.tag == "50A" || f.tag == "50F" || f.tag == "50K" || f.tag == "50")
-        .map(|f| parse_party_field(&f.tag, &f.value))
+        .map(|f| checked_party_field(&f.tag, &f.value))
+        .transpose()?
         .ok_or_else(|| MtError::MissingField {
             tag: "50A/F/K".into(),
             message_type: mt.into(),
@@ -95,7 +98,8 @@ pub fn parse_mt103(block4: &Block4) -> Result<Mt103, MtError> {
         .fields
         .iter()
         .find(|f| f.tag == "59" || f.tag == "59A" || f.tag == "59F")
-        .map(|f| parse_party_field(&f.tag, &f.value))
+        .map(|f| checked_party_field(&f.tag, &f.value))
+        .transpose()?
         .ok_or_else(|| MtError::MissingField {
             tag: "59/59A/59F".into(),
             message_type: mt.into(),
@@ -112,37 +116,45 @@ pub fn parse_mt103(block4: &Block4) -> Result<Mt103, MtError> {
         .map(|f| parse_amount(&f.value))
         .transpose()?;
 
-    let exchange_rate = block4.get("36").map(|f| f.value.clone());
+    let exchange_rate = block4
+        .get("36")
+        .map(|f| super::common::parse_decimal(&f.value, "36"))
+        .transpose()?;
 
     let ordering_institution = block4
         .fields
         .iter()
         .find(|f| f.tag == "52A" || f.tag == "52D")
-        .map(|f| parse_party_field(&f.tag, &f.value));
+        .map(|f| checked_party_field(&f.tag, &f.value))
+        .transpose()?;
 
     let senders_correspondent = block4
         .fields
         .iter()
         .find(|f| f.tag == "53A" || f.tag == "53B" || f.tag == "53D")
-        .map(|f| parse_party_field(&f.tag, &f.value));
+        .map(|f| checked_party_field(&f.tag, &f.value))
+        .transpose()?;
 
     let receivers_correspondent = block4
         .fields
         .iter()
         .find(|f| f.tag == "54A" || f.tag == "54B" || f.tag == "54D")
-        .map(|f| parse_party_field(&f.tag, &f.value));
+        .map(|f| checked_party_field(&f.tag, &f.value))
+        .transpose()?;
 
     let intermediary = block4
         .fields
         .iter()
         .find(|f| f.tag == "56A" || f.tag == "56C" || f.tag == "56D")
-        .map(|f| parse_party_field(&f.tag, &f.value));
+        .map(|f| checked_party_field(&f.tag, &f.value))
+        .transpose()?;
 
     let account_with_institution = block4
         .fields
         .iter()
         .find(|f| f.tag == "57A" || f.tag == "57B" || f.tag == "57C" || f.tag == "57D")
-        .map(|f| parse_party_field(&f.tag, &f.value));
+        .map(|f| checked_party_field(&f.tag, &f.value))
+        .transpose()?;
 
     let remittance_info = block4.get("70").map(|f| f.value.clone());
 

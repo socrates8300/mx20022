@@ -107,6 +107,8 @@ pub struct FieldDef {
     pub rust_name: String,
     /// Resolved type reference.
     pub type_ref: TypeRef,
+    /// Minimum element count, including for repeated elements.
+    pub min_occurs: u32,
     /// Field cardinality, derived from `minOccurs`/`maxOccurs`.
     pub cardinality: Cardinality,
 }

@@ -13,6 +13,15 @@ impl TryFrom<String> for ActiveCurrencyAndAmountSimpleType {
         {
             let value: &str = &value;
             {
+                let violated = !crate::common::validate::is_decimal(value);
+                if violated {
+                    return Err(crate::common::validate::ConstraintError {
+                        kind: crate::common::validate::ConstraintKind::Pattern,
+                        message: "invalid decimal".to_string(),
+                    });
+                }
+            }
+            {
                 let frac_count = value.find('.').map_or(0, |dot| {
                     value[dot + 1..]
                         .chars()
@@ -40,6 +49,16 @@ impl TryFrom<String> for ActiveCurrencyAndAmountSimpleType {
                             "{} (got {})",
                             "value exceeds maximum total digits 18", digit_count
                         ),
+                    });
+                }
+            }
+            {
+                let violated = crate::common::validate::compare_decimal(value, "0")
+                    == Some(core::cmp::Ordering::Less);
+                if violated {
+                    return Err(crate::common::validate::ConstraintError {
+                        kind: crate::common::validate::ConstraintKind::MinInclusive,
+                        message: "value below minimum 0".to_string(),
                     });
                 }
             }
@@ -122,6 +141,15 @@ impl TryFrom<String> for ActiveOrHistoricCurrencyAndAmountSimpleType {
         {
             let value: &str = &value;
             {
+                let violated = !crate::common::validate::is_decimal(value);
+                if violated {
+                    return Err(crate::common::validate::ConstraintError {
+                        kind: crate::common::validate::ConstraintKind::Pattern,
+                        message: "invalid decimal".to_string(),
+                    });
+                }
+            }
+            {
                 let frac_count = value.find('.').map_or(0, |dot| {
                     value[dot + 1..]
                         .chars()
@@ -149,6 +177,16 @@ impl TryFrom<String> for ActiveOrHistoricCurrencyAndAmountSimpleType {
                             "{} (got {})",
                             "value exceeds maximum total digits 18", digit_count
                         ),
+                    });
+                }
+            }
+            {
+                let violated = crate::common::validate::compare_decimal(value, "0")
+                    == Some(core::cmp::Ordering::Less);
+                if violated {
+                    return Err(crate::common::validate::ConstraintError {
+                        kind: crate::common::validate::ConstraintKind::MinInclusive,
+                        message: "value below minimum 0".to_string(),
                     });
                 }
             }
@@ -529,6 +567,15 @@ impl TryFrom<String> for DecimalNumber {
     fn try_from(value: String) -> Result<Self, Self::Error> {
         {
             let value: &str = &value;
+            {
+                let violated = !crate::common::validate::is_decimal(value);
+                if violated {
+                    return Err(crate::common::validate::ConstraintError {
+                        kind: crate::common::validate::ConstraintKind::Pattern,
+                        message: "invalid decimal".to_string(),
+                    });
+                }
+            }
             {
                 let frac_count = value.find('.').map_or(0, |dot| {
                     value[dot + 1..]
@@ -1638,9 +1685,71 @@ impl From<IBAN2007Identifier> for String {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct ISODate(pub String);
+impl TryFrom<String> for ISODate {
+    type Error = crate::common::validate::ConstraintError;
+    #[allow(clippy::unreadable_literal)]
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        {
+            let value: &str = &value;
+            {
+                let violated = crate::common::datetime::validate_iso_date(value).is_err();
+                if violated {
+                    return Err(crate::common::validate::ConstraintError {
+                        kind: crate::common::validate::ConstraintKind::Pattern,
+                        message: "invalid calendar date".to_string(),
+                    });
+                }
+            }
+        }
+        Ok(Self(value))
+    }
+}
+impl ISODate {
+    /// Construct a validated instance, checking all XSD constraints.
+    #[allow(clippy::unreadable_literal)]
+    pub fn new(value: impl Into<String>) -> Result<Self, crate::common::validate::ConstraintError> {
+        Self::try_from(value.into())
+    }
+}
+impl From<ISODate> for String {
+    fn from(v: ISODate) -> Self {
+        v.0
+    }
+}
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct ISODateTime(pub String);
+impl TryFrom<String> for ISODateTime {
+    type Error = crate::common::validate::ConstraintError;
+    #[allow(clippy::unreadable_literal)]
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        {
+            let value: &str = &value;
+            {
+                let violated = crate::common::datetime::validate_iso_datetime(value).is_err();
+                if violated {
+                    return Err(crate::common::validate::ConstraintError {
+                        kind: crate::common::validate::ConstraintKind::Pattern,
+                        message: "invalid timestamp".to_string(),
+                    });
+                }
+            }
+        }
+        Ok(Self(value))
+    }
+}
+impl ISODateTime {
+    /// Construct a validated instance, checking all XSD constraints.
+    #[allow(clippy::unreadable_literal)]
+    pub fn new(value: impl Into<String>) -> Result<Self, crate::common::validate::ConstraintError> {
+        Self::try_from(value.into())
+    }
+}
+impl From<ISODateTime> for String {
+    fn from(v: ISODateTime) -> Self {
+        v.0
+    }
+}
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct ISOTime(pub String);
@@ -2316,6 +2425,15 @@ impl TryFrom<String> for Number {
         {
             let value: &str = &value;
             {
+                let violated = !crate::common::validate::is_decimal(value);
+                if violated {
+                    return Err(crate::common::validate::ConstraintError {
+                        kind: crate::common::validate::ConstraintKind::Pattern,
+                        message: "invalid decimal".to_string(),
+                    });
+                }
+            }
+            {
                 let frac_count = value.find('.').map_or(0, |dot| {
                     value[dot + 1..]
                         .chars()
@@ -2373,6 +2491,15 @@ impl TryFrom<String> for PercentageRate {
     fn try_from(value: String) -> Result<Self, Self::Error> {
         {
             let value: &str = &value;
+            {
+                let violated = !crate::common::validate::is_decimal(value);
+                if violated {
+                    return Err(crate::common::validate::ConstraintError {
+                        kind: crate::common::validate::ConstraintKind::Pattern,
+                        message: "invalid decimal".to_string(),
+                    });
+                }
+            }
             {
                 let frac_count = value.find('.').map_or(0, |dot| {
                     value[dot + 1..]
@@ -9051,6 +9178,17 @@ impl crate::common::validate::Validatable for ActiveCurrencyAndAmountSimpleType 
     ) {
         {
             let value: &str = &self.0;
+            let violated = !crate::common::validate::is_decimal(value);
+            if violated {
+                violations.push(crate::common::validate::ConstraintViolation {
+                    path: path.to_string(),
+                    message: "invalid decimal".to_string(),
+                    kind: crate::common::validate::ConstraintKind::Pattern,
+                });
+            }
+        }
+        {
+            let value: &str = &self.0;
             let frac_count = value.find('.').map_or(0, |dot| {
                 value[dot + 1..]
                     .chars()
@@ -9081,6 +9219,18 @@ impl crate::common::validate::Validatable for ActiveCurrencyAndAmountSimpleType 
                         "value exceeds maximum total digits 18", digit_count
                     ),
                     kind: crate::common::validate::ConstraintKind::TotalDigits,
+                });
+            }
+        }
+        {
+            let value: &str = &self.0;
+            let violated = crate::common::validate::compare_decimal(value, "0")
+                == Some(core::cmp::Ordering::Less);
+            if violated {
+                violations.push(crate::common::validate::ConstraintViolation {
+                    path: path.to_string(),
+                    message: "value below minimum 0".to_string(),
+                    kind: crate::common::validate::ConstraintKind::MinInclusive,
                 });
             }
         }
@@ -9130,6 +9280,17 @@ impl crate::common::validate::Validatable for ActiveOrHistoricCurrencyAndAmountS
     ) {
         {
             let value: &str = &self.0;
+            let violated = !crate::common::validate::is_decimal(value);
+            if violated {
+                violations.push(crate::common::validate::ConstraintViolation {
+                    path: path.to_string(),
+                    message: "invalid decimal".to_string(),
+                    kind: crate::common::validate::ConstraintKind::Pattern,
+                });
+            }
+        }
+        {
+            let value: &str = &self.0;
             let frac_count = value.find('.').map_or(0, |dot| {
                 value[dot + 1..]
                     .chars()
@@ -9160,6 +9321,18 @@ impl crate::common::validate::Validatable for ActiveOrHistoricCurrencyAndAmountS
                         "value exceeds maximum total digits 18", digit_count
                     ),
                     kind: crate::common::validate::ConstraintKind::TotalDigits,
+                });
+            }
+        }
+        {
+            let value: &str = &self.0;
+            let violated = crate::common::validate::compare_decimal(value, "0")
+                == Some(core::cmp::Ordering::Less);
+            if violated {
+                violations.push(crate::common::validate::ConstraintViolation {
+                    path: path.to_string(),
+                    message: "value below minimum 0".to_string(),
+                    kind: crate::common::validate::ConstraintKind::MinInclusive,
                 });
             }
         }
@@ -9456,6 +9629,17 @@ impl crate::common::validate::Validatable for DecimalNumber {
         path: &str,
         violations: &mut Vec<crate::common::validate::ConstraintViolation>,
     ) {
+        {
+            let value: &str = &self.0;
+            let violated = !crate::common::validate::is_decimal(value);
+            if violated {
+                violations.push(crate::common::validate::ConstraintViolation {
+                    path: path.to_string(),
+                    message: "invalid decimal".to_string(),
+                    kind: crate::common::validate::ConstraintKind::Pattern,
+                });
+            }
+        }
         {
             let value: &str = &self.0;
             let frac_count = value.find('.').map_or(0, |dot| {
@@ -10148,19 +10332,43 @@ impl crate::common::validate::Validatable for IBAN2007Identifier {
     }
 }
 impl crate::common::validate::Validatable for ISODate {
+    #[allow(clippy::unreadable_literal)]
     fn validate_constraints(
         &self,
-        _path: &str,
-        _violations: &mut Vec<crate::common::validate::ConstraintViolation>,
+        path: &str,
+        violations: &mut Vec<crate::common::validate::ConstraintViolation>,
     ) {
+        {
+            let value: &str = &self.0;
+            let violated = crate::common::datetime::validate_iso_date(value).is_err();
+            if violated {
+                violations.push(crate::common::validate::ConstraintViolation {
+                    path: path.to_string(),
+                    message: "invalid calendar date".to_string(),
+                    kind: crate::common::validate::ConstraintKind::Pattern,
+                });
+            }
+        }
     }
 }
 impl crate::common::validate::Validatable for ISODateTime {
+    #[allow(clippy::unreadable_literal)]
     fn validate_constraints(
         &self,
-        _path: &str,
-        _violations: &mut Vec<crate::common::validate::ConstraintViolation>,
+        path: &str,
+        violations: &mut Vec<crate::common::validate::ConstraintViolation>,
     ) {
+        {
+            let value: &str = &self.0;
+            let violated = crate::common::datetime::validate_iso_datetime(value).is_err();
+            if violated {
+                violations.push(crate::common::validate::ConstraintViolation {
+                    path: path.to_string(),
+                    message: "invalid timestamp".to_string(),
+                    kind: crate::common::validate::ConstraintKind::Pattern,
+                });
+            }
+        }
     }
 }
 impl crate::common::validate::Validatable for ISOTime {
@@ -10630,6 +10838,17 @@ impl crate::common::validate::Validatable for Number {
     ) {
         {
             let value: &str = &self.0;
+            let violated = !crate::common::validate::is_decimal(value);
+            if violated {
+                violations.push(crate::common::validate::ConstraintViolation {
+                    path: path.to_string(),
+                    message: "invalid decimal".to_string(),
+                    kind: crate::common::validate::ConstraintKind::Pattern,
+                });
+            }
+        }
+        {
+            let value: &str = &self.0;
             let frac_count = value.find('.').map_or(0, |dot| {
                 value[dot + 1..]
                     .chars()
@@ -10672,6 +10891,17 @@ impl crate::common::validate::Validatable for PercentageRate {
         path: &str,
         violations: &mut Vec<crate::common::validate::ConstraintViolation>,
     ) {
+        {
+            let value: &str = &self.0;
+            let violated = !crate::common::validate::is_decimal(value);
+            if violated {
+                violations.push(crate::common::validate::ConstraintViolation {
+                    path: path.to_string(),
+                    message: "invalid decimal".to_string(),
+                    kind: crate::common::validate::ConstraintKind::Pattern,
+                });
+            }
+        }
         {
             let value: &str = &self.0;
             let frac_count = value.find('.').map_or(0, |dot| {
@@ -12531,6 +12761,14 @@ impl crate::common::validate::Validatable for DocumentLineInformation1 {
         path: &str,
         violations: &mut Vec<crate::common::validate::ConstraintViolation>,
     ) {
+        crate::common::validate::check_occurrences(
+            path,
+            "Id",
+            self.id.len(),
+            1usize,
+            usize::MAX,
+            violations,
+        );
         for (idx, elem) in self.id.iter().enumerate() {
             let snap = violations.len();
             elem.validate_constraints("", violations);
@@ -12667,6 +12905,14 @@ impl crate::common::validate::Validatable for FinancialInstitutionCreditTransfer
                 }
             }
         }
+        crate::common::validate::check_occurrences(
+            path,
+            "CdtTrfTxInf",
+            self.cdt_trf_tx_inf.len(),
+            1usize,
+            usize::MAX,
+            violations,
+        );
         for (idx, elem) in self.cdt_trf_tx_inf.iter().enumerate() {
             let snap = violations.len();
             elem.validate_constraints("", violations);
@@ -13811,6 +14057,14 @@ impl crate::common::validate::Validatable for PostalAddress24 {
                 }
             }
         }
+        crate::common::validate::check_occurrences(
+            path,
+            "AdrLine",
+            self.adr_line.len(),
+            0usize,
+            7usize,
+            violations,
+        );
         for (idx, elem) in self.adr_line.iter().enumerate() {
             let snap = violations.len();
             elem.validate_constraints("", violations);
@@ -14479,6 +14733,14 @@ impl crate::common::validate::Validatable for StructuredRemittanceInformation17 
                 }
             }
         }
+        crate::common::validate::check_occurrences(
+            path,
+            "AddtlRmtInf",
+            self.addtl_rmt_inf.len(),
+            0usize,
+            3usize,
+            violations,
+        );
         for (idx, elem) in self.addtl_rmt_inf.iter().enumerate() {
             let snap = violations.len();
             elem.validate_constraints("", violations);

@@ -26,7 +26,30 @@ pub fn party_to_party_id(party: &PartyInfo) -> pacs008::PartyIdentification272 {
         .as_deref()
         .map(|n| pacs008::Max140Text(n.to_string()));
 
-    let pstl_adr = if party.address_lines.is_empty() {
+    let id = party
+        .account
+        .as_ref()
+        .and_then(|a| a.bic.as_ref())
+        .map(|bic| {
+            ChoiceWrapper::new(pacs008::Party52Choice::OrgId(
+                pacs008::OrganisationIdentification39 {
+                    any_bic: Some(pacs008::AnyBICDec2014Identifier(bic.clone())),
+                    lei: None,
+                    othr: vec![],
+                },
+            ))
+        });
+    pacs008::PartyIdentification272 {
+        nm,
+        pstl_adr: postal_address(party),
+        id,
+        ctry_of_res: None,
+        ctct_dtls: None,
+    }
+}
+
+fn postal_address(party: &PartyInfo) -> Option<pacs008::PostalAddress27> {
+    if party.address_lines.is_empty() {
         None
     } else {
         let adr_line = party
@@ -38,14 +61,6 @@ pub fn party_to_party_id(party: &PartyInfo) -> pacs008::PartyIdentification272 {
             .adr_line(adr_line)
             .build()
             .ok()
-    };
-
-    pacs008::PartyIdentification272 {
-        nm,
-        pstl_adr,
-        id: None,
-        ctry_of_res: None,
-        ctct_dtls: None,
     }
 }
 
@@ -75,7 +90,7 @@ pub fn party_to_fi_id(party: &PartyInfo) -> pacs008::BranchAndFinancialInstituti
         clr_sys_mmb_id: None,
         lei: None,
         nm,
-        pstl_adr: None,
+        pstl_adr: postal_address(party),
         othr: None,
     };
 
@@ -184,16 +199,13 @@ pub fn code_to_charges(code: &pacs008::ChargeBearerType1Code) -> &'static str {
 /// Returns [`TranslationError::InvalidFieldValue`] when the string is not a
 /// well-formed `YYYY-MM-DD` date.
 pub fn iso_date_to_yymmdd(iso: &str) -> Result<String, TranslationError> {
-    // Expected: YYYY-MM-DD (10 chars)
-    let parts: Vec<&str> = iso.split('-').collect();
-    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
-        return Err(TranslationError::InvalidFieldValue {
+    mx20022_model::common::datetime::validate_iso_date(iso).map_err(|detail| {
+        TranslationError::InvalidFieldValue {
             field: "date".into(),
-            detail: format!("expected ISO date YYYY-MM-DD, got '{iso}'"),
-        });
-    }
-    let yy = &parts[0][2..]; // last two digits of the year
-    Ok(format!("{}{}{}", yy, parts[1], parts[2]))
+            detail,
+        }
+    })?;
+    Ok(format!("{}{}{}", &iso[2..4], &iso[5..7], &iso[8..10]))
 }
 
 // ---------------------------------------------------------------------------
@@ -265,6 +277,14 @@ pub fn validate_mt_field(tag: &str, value: &str) -> Result<(), TranslationError>
         detail: detail.to_string(),
     };
 
+    if !matches!(
+        tag.as_bytes(),
+        [b'0'..=b'9', b'0'..=b'9'] | [b'0'..=b'9', b'0'..=b'9', b'A'..=b'Z']
+    ) {
+        return Err(reject(
+            "expected two digits and an optional uppercase letter",
+        ));
+    }
     if !value.is_ascii() {
         return Err(reject(
             "non-ASCII characters are not allowed in SWIFT fields",
@@ -278,17 +298,13 @@ pub fn validate_mt_field(tag: &str, value: &str) -> Result<(), TranslationError>
             "carriage returns are not allowed in SWIFT field values",
         ));
     }
-    if value.contains('\n') {
-        if !is_multiline_tag(tag) {
-            return Err(reject("newlines are not allowed in single-line fields"));
-        }
-        for line in value.lines() {
-            if line.starts_with(':') || line.starts_with('-') {
-                return Err(reject(
-                    "lines starting with ':' or '-' would forge SWIFT fields",
-                ));
-            }
-        }
+    if value.contains('\n') && !is_multiline_tag(tag) {
+        return Err(reject("newlines are not allowed in single-line fields"));
+    }
+    if is_multiline_tag(tag) && value.lines().any(|line| line.starts_with([':', '-'])) {
+        return Err(reject(
+            "lines starting with ':' or '-' would forge SWIFT fields",
+        ));
     }
     Ok(())
 }
@@ -361,10 +377,14 @@ pub fn format_mt_message(
     receiver_bic: &str,
     fields: &[(String, String)],
 ) -> Result<String, TranslationError> {
-    // Pad BIC to 12 chars (LT address format)
-    let sender_lt = pad_lt_address(sender_bic);
-    let receiver_lt = pad_lt_address(receiver_bic);
-
+    if msg_type.len() != 3 || !msg_type.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(TranslationError::InvalidFieldValue {
+            field: "message type".into(),
+            detail: "expected three digits".into(),
+        });
+    }
+    let sender_lt = pad_lt_address(sender_bic)?;
+    let receiver_lt = pad_lt_address(receiver_bic)?;
     let mut body = String::new();
     for (tag, value) in fields {
         validate_mt_field(tag, value)?;
@@ -380,17 +400,124 @@ pub fn format_mt_message(
     ))
 }
 
-/// Pad or truncate a BIC to a 12-character LT address.
-pub(crate) fn pad_lt_address(bic: &str) -> String {
-    // LT address = BIC8 (4+2+2) + LT letter (X) + branch (XXX) = 12 chars
-    let clean: String = bic.chars().filter(char::is_ascii_alphanumeric).collect();
-    match clean.len() {
-        8 => format!("{clean}XXXX"),
-        11 => format!("{clean}X"),
-        12 => clean,
-        n if n < 8 => format!("{clean:X<12}"), // pad with X
-        _ => clean[..12].to_string(),
+/// The optional account precedes either the BIC or four name and address lines.
+pub(crate) fn party_field<'a>(
+    text_tag: &str,
+    bic: Option<&str>,
+    account: Option<&str>,
+    name: Option<&str>,
+    address: impl Iterator<Item = &'a str>,
+    warnings: &mut TranslationWarnings,
+) -> Result<(String, String), TranslationError> {
+    let tag = if bic.is_some() {
+        format!("{}A", &text_tag[..2])
+    } else {
+        text_tag.to_owned()
+    };
+    let invalid = |detail: &str| TranslationError::InvalidFieldValue {
+        field: format!(":{tag}:"),
+        detail: detail.into(),
+    };
+    let mut lines = Vec::new();
+    if let Some(raw) = account {
+        let line = swift_line(&tag, &format!("/{raw}"), warnings)?;
+        if raw.is_empty() || line.len() > 35 {
+            return Err(invalid(
+                "account must fit on one line of 1 to 34 characters",
+            ));
+        }
+        lines.push(line);
     }
+    if let Some(code) = bic {
+        if !is_valid_bic(code) {
+            return Err(invalid("invalid option A BIC"));
+        }
+        lines.push(code.into());
+    } else {
+        let name = name.filter(|n| !n.trim().is_empty()).ok_or_else(|| {
+            TranslationError::MissingField {
+                field: format!(":{tag}:"),
+                context: "party name or BIC".into(),
+            }
+        })?;
+        let name = swift_line(&tag, name, warnings)?;
+        if name.trim().is_empty() {
+            return Err(invalid("name contains no representable characters"));
+        }
+        if name.trim_start().starts_with('/') {
+            return Err(invalid(
+                "a name starting with '/' would be read as an account",
+            ));
+        }
+        let wrapped = crate::mappings::charset::wrap_lines(&name, 35, 4)
+            .map_err(|_| invalid("name exceeds four 35-character lines"))?;
+        let remaining = 4 - wrapped.len();
+        lines.extend(wrapped);
+        for (index, value) in address.enumerate() {
+            let mut line = swift_line(&tag, value, warnings)?;
+            if index >= remaining {
+                warnings.add(
+                    format!(":{tag}:"),
+                    "address truncated after four name and address lines",
+                );
+                break;
+            }
+            if line.len() > 35 {
+                warnings.add(
+                    format!(":{tag}:"),
+                    "address line truncated to 35 characters",
+                );
+                line.truncate(35);
+            }
+            lines.push(line);
+        }
+    }
+    Ok((tag, lines.join("\n")))
+}
+
+pub(crate) fn check_reporting_lines(lines: &[&str]) -> Result<(), TranslationError> {
+    if lines.is_empty()
+        || lines.len() > 3
+        || lines
+            .iter()
+            .any(|s| s.is_empty() || s.chars().count() > 35 || s.contains(['\n', '\r']))
+    {
+        return Err(TranslationError::InvalidFieldValue {
+            field: ":77B:".into(),
+            detail: "expected one to three lines of 1 to 35 characters".into(),
+        });
+    }
+    Ok(())
+}
+
+/// A logical terminal address inserts the terminal letter before the branch.
+fn pad_lt_address(bic: &str) -> Result<String, TranslationError> {
+    if !is_valid_bic(bic) {
+        return Err(TranslationError::InvalidFieldValue {
+            field: "BIC".into(),
+            detail: "expected an 8- or 11-character BIC".into(),
+        });
+    }
+    Ok(format!(
+        "{}X{}",
+        &bic[..8],
+        if bic.len() == 8 { "XXX" } else { &bic[8..] }
+    ))
+}
+
+/// Validate a scalar component before joining it into a multiline field.
+pub(crate) fn swift_line(
+    tag: &str,
+    value: &str,
+    warnings: &mut TranslationWarnings,
+) -> Result<String, TranslationError> {
+    if value.contains(['\n', '\r']) {
+        return Err(TranslationError::InvalidFieldValue {
+            field: format!(":{tag}:"),
+            detail: "expected a single line".into(),
+        });
+    }
+    swift_text(tag, value, warnings)
 }
 
 // ---------------------------------------------------------------------------
@@ -535,7 +662,7 @@ mod tests {
     #[test]
     fn format_mt_message_rejects_injected_field() {
         let fields = vec![("20".to_string(), "REF\n:32A:240101USD999999,00".to_string())];
-        let err = format_mt_message("103", "BANKBEBBAXXX", "BANKDEFFXXXX", &fields).unwrap_err();
+        let err = format_mt_message("103", "BANKBEBBXXX", "BANKDEFFXXX", &fields).unwrap_err();
         assert!(matches!(err, TranslationError::InvalidFieldValue { .. }));
     }
 

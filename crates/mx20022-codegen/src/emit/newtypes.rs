@@ -39,7 +39,7 @@ pub fn emit_newtype(def: &NewtypeDef) -> TokenStream {
     };
 
     // Emit TryFrom + new + From for constrained, non-bool newtypes.
-    if !def.constraints.is_empty() && def.inner != RustType::Bool {
+    if def.inner != RustType::Bool {
         tokens.extend(emit_try_from(def));
     }
 
@@ -56,16 +56,13 @@ fn emit_try_from(def: &NewtypeDef) -> TokenStream {
         .any(|c| matches!(c, Constraint::Pattern(p) if super::validate::is_ascii_only_pattern(p)));
 
     // Collect constraint checks. Each produces a guard block.
-    let guard_blocks: Vec<TokenStream> = def
-        .constraints
-        .iter()
-        .filter_map(|c| {
-            let parts = super::validate::emit_constraint_expr(c, def.inner, ascii_only, false)?;
+    let guard_blocks: Vec<TokenStream> = super::validate::checks(def, ascii_only, false)
+        .map(|(parts, _)| {
             let preamble = parts.preamble;
             let condition = parts.condition;
             let message = parts.message;
             let kind = parts.kind;
-            Some(quote! {
+            quote! {
                 {
                     #preamble
                     let violated = #condition;
@@ -76,7 +73,7 @@ fn emit_try_from(def: &NewtypeDef) -> TokenStream {
                         });
                     }
                 }
-            })
+            }
         })
         .collect();
 

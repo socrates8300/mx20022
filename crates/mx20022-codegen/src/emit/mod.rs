@@ -166,6 +166,7 @@ mod tests {
                     xml_name: "Name".to_owned(),
                     rust_name: "name".to_owned(),
                     type_ref: TypeRef::Builtin(RustType::String),
+                    min_occurs: 1,
                     cardinality: Cardinality::Required,
                 }],
             }),

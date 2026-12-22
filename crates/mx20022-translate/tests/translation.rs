@@ -399,7 +399,7 @@ fn regulatory_reporting_survives_mt103_roundtrip() {
 fn instd_amt_xchg_rate_and_intermediary_survive_mt103_roundtrip() {
     let raw = MT103_RAW.replace(
         ":52A:BANKBEBBXXX",
-        ":33B:EUR1100,00\n:36:1.1\n:56A:CHASUS33XXX\n:52A:BANKBEBBXXX",
+        ":33B:EUR1100,00\n:36:1,1\n:56A:CHASUS33XXX\n:52A:BANKBEBBXXX",
     );
     let msg = parse(&raw).unwrap();
     let mt103 = parse_mt103(&msg.block4).unwrap();

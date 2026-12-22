@@ -174,6 +174,7 @@ fn lower_field(el: &SequenceElement) -> FieldDef {
         xml_name: el.name.clone(),
         rust_name: xml_to_snake_case(&el.name),
         type_ref,
+        min_occurs: el.min_occurs,
         cardinality,
     }
 }

@@ -15,7 +15,7 @@
 use std::path::Path;
 
 use super::schema_check;
-use super::xml_extract::{extract_all_attributes, extract_all_elements, extract_element};
+use super::xml_extract::Payload;
 use super::MAX_FILE_SIZE;
 use mx20022_parse::envelope::detect_message_type;
 use mx20022_validate::schemes::{
@@ -156,113 +156,87 @@ pub fn run(file: &Path, scheme: Option<&str>) -> Result<(), ValidateError> {
     }
     println!();
 
-    // A scheme that cannot check this message's fields must not report a
-    // false "OK".
-    if let Some(v) = scheme_validator.as_deref() {
-        if !v.has_field_rules(&msg_id.dotted()) {
+    let message_type = msg_id.dotted();
+    let mut result = ValidationResult::default();
+
+    let checked = mx20022_parse::de::strip_opaque_envelopes(&xml).and_then(|view| {
+        let payload = Payload::read(&view, &message_type)?;
+        result
+            .errors
+            .extend(schema_check::schema_findings(&payload, &message_type));
+        result.merge(check_fields(&payload));
+        Ok(())
+    });
+    if let Err(error) = checked {
+        result.errors.push(schema_check::parse_finding(&error));
+    }
+
+    // --- Scheme-specific validation ----------------------------------------
+    if let Some(validator) = scheme_validator {
+        result.merge(validator.validate(&xml, &message_type));
+        if !validator.has_field_rules(&message_type) {
+            // Keep independent size and envelope findings. Unlisted types
+            // have no scheme findings, so avoid printing a false success.
+            if !result.errors.is_empty() {
+                print_findings(&result);
+            }
             return Err(ValidateError::SchemeNoRules {
-                scheme: v.name().to_owned(),
-                message: msg_id.dotted(),
+                scheme: validator.name().to_owned(),
+                message: message_type,
             });
         }
     }
 
+    print_result(&result)
+}
+
+pub(super) fn check_fields(payload: &Payload<'_>) -> ValidationResult {
     let registry = RuleRegistry::with_defaults();
     let mut result = ValidationResult::default();
-
-    // --- XSD schema constraints (typed model) -------------------------------
-    result
-        .errors
-        .extend(schema_check::schema_findings(&xml, &msg_id.dotted()));
-
-    // --- BIC fields --------------------------------------------------------
-    // BICFI appears in both AppHdr and pacs messages.
-    let bic_tags = ["BICFI", "BIC"];
-    for tag in bic_tags {
-        for (idx, value) in extract_all_elements(&xml, tag).into_iter().enumerate() {
-            let path = format!("//{tag}[{}]", idx + 1);
-            let errors = registry.validate_field(value, &path, &["BIC_CHECK"]);
-            result.errors.extend(errors);
+    for (tag, rule) in [
+        ("BICFI", "BIC_CHECK"),
+        ("BIC", "BIC_CHECK"),
+        ("AnyBIC", "BIC_CHECK"),
+        ("IBAN", "IBAN_CHECK"),
+        ("Ccy", "CURRENCY_CHECK"),
+        ("@Ccy", "CURRENCY_CHECK"),
+        ("LEI", "LEI_CHECK"),
+        ("CreDtTm", "DATETIME_CHECK"),
+        ("IntrBkSttlmDt", "DATE_CHECK"),
+    ] {
+        if let Some(values) = payload.fields.get(tag) {
+            for (index, value) in values.iter().enumerate() {
+                let path = format!("//{tag}[{}]", index + 1);
+                result
+                    .errors
+                    .extend(registry.validate_field(value.trim(), &path, &[rule]));
+            }
         }
     }
-
-    // --- IBAN fields -------------------------------------------------------
-    for (idx, value) in extract_all_elements(&xml, "IBAN").into_iter().enumerate() {
-        let path = format!("//IBAN[{}]", idx + 1);
-        let errors = registry.validate_field(value, &path, &["IBAN_CHECK"]);
-        result.errors.extend(errors);
-    }
-
-    // --- Currency codes ----------------------------------------------------
-    // Appears as element content (<Ccy>USD</Ccy>) and as an attribute (Ccy="USD").
-    for (idx, value) in extract_all_elements(&xml, "Ccy").into_iter().enumerate() {
-        let path = format!("//Ccy[{}]", idx + 1);
-        let errors = registry.validate_field(value, &path, &["CURRENCY_CHECK"]);
-        result.errors.extend(errors);
-    }
-    for (idx, value) in extract_all_attributes(&xml, "Ccy").into_iter().enumerate() {
-        let path = format!("//@Ccy[{}]", idx + 1);
-        let errors = registry.validate_field(value, &path, &["CURRENCY_CHECK"]);
-        result.errors.extend(errors);
-    }
-
-    // --- LEI elements ------------------------------------------------------
-    for (idx, value) in extract_all_elements(&xml, "LEI").into_iter().enumerate() {
-        let path = format!("//LEI[{}]", idx + 1);
-        let errors = registry.validate_field(value, &path, &["LEI_CHECK"]);
-        result.errors.extend(errors);
-    }
-
-    // --- Datetime fields ---------------------------------------------------
-    // CreDtTm appears in GrpHdr; validate as ISO 8601 datetime.
-    for (idx, value) in extract_all_elements(&xml, "CreDtTm")
-        .into_iter()
-        .enumerate()
-    {
-        let path = format!("//CreDtTm[{}]", idx + 1);
-        let errors = registry.validate_field(value, &path, &["DATETIME_CHECK"]);
-        result.errors.extend(errors);
-    }
-
-    // --- Date fields -------------------------------------------------------
-    // IntrBkSttlmDt appears in pacs messages; validate as ISO 8601 date.
-    for (idx, value) in extract_all_elements(&xml, "IntrBkSttlmDt")
-        .into_iter()
-        .enumerate()
-    {
-        let path = format!("//IntrBkSttlmDt[{}]", idx + 1);
-        let errors = registry.validate_field(value, &path, &["DATE_CHECK"]);
-        result.errors.extend(errors);
-    }
-
-    // --- Message ID presence check -----------------------------------------
-    // BizMsgIdr (AppHdr) or MsgId (pacs/pain/camt GrpHdr)
-    let msg_id_present = extract_element(&xml, "BizMsgIdr")
-        .or_else(|| extract_element(&xml, "MsgId"))
-        .is_some();
-
-    if !msg_id_present {
-        use mx20022_validate::ValidationError;
-        result.errors.push(ValidationError::new(
+    if !payload.fields.contains_key("BizMsgIdr") && !payload.fields.contains_key("MsgId") {
+        result.errors.push(mx20022_validate::ValidationError::new(
             "//GrpHdr/MsgId",
             Severity::Warning,
             "MSG_ID_MISSING",
             "No message identifier (BizMsgIdr / MsgId) found in document",
         ));
     }
-
-    // --- Scheme-specific validation ----------------------------------------
-    if let Some(validator) = scheme_validator {
-        let scheme_result = validator.validate(&xml, &msg_id.dotted());
-        result.merge(scheme_result);
-    }
-
-    print_result(&result)
+    result
 }
 
 /// Print validation findings and convert Error-severity results into the
 /// command's non-zero outcome.
 fn print_result(result: &ValidationResult) -> Result<(), ValidateError> {
+    print_findings(result);
+    if !result.is_valid() {
+        return Err(ValidateError::ValidationFailed {
+            error_count: result.error_count(),
+        });
+    }
+    Ok(())
+}
+
+fn print_findings(result: &ValidationResult) {
     let error_count = result.error_count();
     let warning_count = result.warning_count();
 
@@ -283,11 +257,4 @@ fn print_result(result: &ValidationResult) -> Result<(), ValidateError> {
         println!();
         println!("Result: {error_count} error(s), {warning_count} warning(s)");
     }
-
-    if !result.is_valid() {
-        // Signal failure to the caller which will call std::process::exit(1).
-        return Err(ValidateError::ValidationFailed { error_count });
-    }
-
-    Ok(())
 }

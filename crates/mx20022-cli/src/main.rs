@@ -58,7 +58,7 @@ enum Command {
         /// Override the MX message ID (derived from filename by default)
         #[arg(long)]
         msg_id: Option<String>,
-        /// Override the MX creation timestamp (ISO 8601, e.g. 2023-06-15T10:00:00)
+        /// Override the MX creation timestamp (ISO 8601, optional time zone, e.g. 2023-06-15T10:00:00Z)
         #[arg(long)]
         creation_time: Option<String>,
     },

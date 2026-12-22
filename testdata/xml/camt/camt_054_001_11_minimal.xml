@@ -5,5 +5,11 @@
       <MsgId>CAMT054-20240101-001</MsgId>
       <CreDtTm>2024-01-01T12:00:00Z</CreDtTm>
     </GrpHdr>
+    <Ntfctn>
+      <Id>NOTIF-20240101-001</Id>
+      <Acct>
+        <Id><IBAN>NL91ABNA0417164300</IBAN></Id>
+      </Acct>
+    </Ntfctn>
   </BkToCstmrDbtCdtNtfctn>
 </Document>

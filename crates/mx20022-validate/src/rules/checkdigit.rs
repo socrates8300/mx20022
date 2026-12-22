@@ -17,7 +17,7 @@ pub(crate) fn alpha_to_numeric(s: &str) -> String {
         if c.is_ascii_digit() {
             out.push(c);
         } else {
-            let n = (c as u32) - ('A' as u32) + 10;
+            let n = u32::from(c.to_ascii_uppercase()) - u32::from('A') + 10;
             out.push_str(&n.to_string());
         }
     }

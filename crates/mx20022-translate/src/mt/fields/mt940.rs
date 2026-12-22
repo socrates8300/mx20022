@@ -337,11 +337,8 @@ fn parse_61(s: &str) -> Result<StatementLine, MtError> {
             && first_line.len() > pos + 4
             && matches!(first_line.chars().nth(pos + 4), Some('D' | 'C' | 'R'))
         {
-            let ed = parse_date_mmdd(value_year, maybe_mmdd).ok();
-            if ed.is_some() {
-                pos += 4;
-            }
-            ed
+            pos += 4;
+            Some(parse_date_mmdd(value_year, maybe_mmdd)?)
         } else {
             None
         }
@@ -402,7 +399,7 @@ fn parse_61(s: &str) -> Result<StatementLine, MtError> {
         }
     }
     let raw_amount = &first_line[amount_start..pos];
-    let amount = raw_amount.replace(',', ".");
+    let amount = super::common::parse_decimal(raw_amount, tag)?;
 
     // Transaction type: letter + 3 chars (e.g. `NTRN`, `NMSC`).
     if pos + 4 > first_line.len() {

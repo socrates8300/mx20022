@@ -134,7 +134,24 @@ fn emit_field_validation(field: &FieldDef, choice_types: &HashSet<String>) -> To
             } else {
                 quote! { elem.validate_constraints("", violations); }
             };
+            let min = field.min_occurs as usize;
+            let max = match field.cardinality {
+                Cardinality::BoundedVec(n) => {
+                    let limit = n as usize;
+                    Some(quote! { #limit })
+                }
+                _ if min > 0 => Some(quote! { usize::MAX }),
+                _ => None,
+            };
+            let bounds = max.map(|max| {
+                quote! {
+                    crate::common::validate::check_occurrences(
+                        path, #xml_name, self.#rust_name.len(), #min, #max, violations,
+                    );
+                }
+            });
             quote! {
+                #bounds
                 for (idx, elem) in self.#rust_name.iter().enumerate() {
                     let snap = violations.len();
                     #call
@@ -210,11 +227,8 @@ fn emit_newtype_validatable(def: &NewtypeDef) -> TokenStream {
         .count();
     let hoist_len = length_constraint_count >= 2;
 
-    // Only generate checks for constraints we can evaluate without regex.
-    let constraint_checks: TokenStream = def
-        .constraints
-        .iter()
-        .filter_map(|c| emit_constraint_check(c, def.inner, ascii_only, hoist_len))
+    let constraint_checks: TokenStream = checks(def, ascii_only, hoist_len)
+        .map(|(parts, needs_value)| emit_constraint_check(parts, needs_value))
         .collect();
 
     // If there are no constraint checks, emit a no-op body.
@@ -364,8 +378,32 @@ pub(crate) fn emit_constraint_expr(
                 kind: quote! { crate::common::validate::ConstraintKind::Pattern },
             })
         }
-        // MinInclusive/MaxInclusive require numeric parsing — deferred.
-        Constraint::MinInclusive(_) | Constraint::MaxInclusive(_) => None,
+        Constraint::MinInclusive(bound) | Constraint::MaxInclusive(bound) => {
+            if inner != RustType::Decimal {
+                return None;
+            }
+            let (ordering, kind, msg) = if matches!(constraint, Constraint::MinInclusive(_)) {
+                (
+                    quote! { Less },
+                    quote! { MinInclusive },
+                    format!("value below minimum {bound}"),
+                )
+            } else {
+                (
+                    quote! { Greater },
+                    quote! { MaxInclusive },
+                    format!("value above maximum {bound}"),
+                )
+            };
+            Some(ConstraintCheckParts {
+                preamble: TokenStream::new(),
+                condition: quote! {
+                    crate::common::validate::compare_decimal(value, #bound) == Some(core::cmp::Ordering::#ordering)
+                },
+                message: quote! { #msg.to_string() },
+                kind: quote! { crate::common::validate::ConstraintKind::#kind },
+            })
+        }
     }
 }
 
@@ -456,31 +494,64 @@ pub(crate) fn is_ascii_only_pattern(pattern: &str) -> bool {
     true
 }
 
-fn emit_constraint_check(
-    constraint: &Constraint,
-    inner: RustType,
+/// Use the same lexical and facet checks for construction and validation.
+pub(super) fn checks(
+    def: &NewtypeDef,
     ascii_only: bool,
     hoist_len: bool,
-) -> Option<TokenStream> {
-    let parts = emit_constraint_expr(constraint, inner, ascii_only, hoist_len)?;
+) -> impl Iterator<Item = (ConstraintCheckParts, bool)> + '_ {
+    let intrinsic = match def.inner {
+        RustType::Decimal => Some((
+            quote! { !crate::common::validate::is_decimal(value) },
+            "invalid decimal",
+        )),
+        RustType::Date => Some((
+            quote! { crate::common::datetime::validate_iso_date(value).is_err() },
+            "invalid calendar date",
+        )),
+        RustType::DateTime => Some((
+            quote! { crate::common::datetime::validate_iso_datetime(value).is_err() },
+            "invalid timestamp",
+        )),
+        _ => None,
+    };
+    intrinsic
+        .into_iter()
+        .map(|(condition, message)| {
+            (
+                ConstraintCheckParts {
+                    preamble: TokenStream::new(),
+                    condition,
+                    message: quote! { #message.to_string() },
+                    kind: quote! { crate::common::validate::ConstraintKind::Pattern },
+                },
+                true,
+            )
+        })
+        .chain(def.constraints.iter().filter_map(move |c| {
+            let needs_value =
+                !hoist_len || !matches!(c, Constraint::MinLength(_) | Constraint::MaxLength(_));
+            Some((
+                emit_constraint_expr(c, def.inner, ascii_only, hoist_len)?,
+                needs_value,
+            ))
+        }))
+}
+
+fn emit_constraint_check(parts: ConstraintCheckParts, needs_value: bool) -> TokenStream {
     let preamble = parts.preamble;
     let condition = parts.condition;
     let message = parts.message;
     let kind = parts.kind;
 
     // When length is hoisted, length constraints don't need `value` binding.
-    let needs_value = !hoist_len
-        || !matches!(
-            constraint,
-            Constraint::MinLength(_) | Constraint::MaxLength(_)
-        );
     let value_binding = if needs_value {
         quote! { let value: &str = &self.0; }
     } else {
         TokenStream::new()
     };
 
-    Some(quote! {
+    quote! {
         {
             #value_binding
             #preamble
@@ -493,7 +564,7 @@ fn emit_constraint_check(
                 });
             }
         }
-    })
+    }
 }
 
 // ── ValueWithAttr ────────────────────────────────────────────────────────────
@@ -769,18 +840,21 @@ mod tests {
                     xml_name: "MsgId".to_owned(),
                     rust_name: "msg_id".to_owned(),
                     type_ref: TypeRef::Named("Max35Text".to_owned()),
+                    min_occurs: 1,
                     cardinality: Cardinality::Required,
                 },
                 FieldDef {
                     xml_name: "PmtTpInf".to_owned(),
                     rust_name: "pmt_tp_inf".to_owned(),
                     type_ref: TypeRef::Named("SomeType".to_owned()),
+                    min_occurs: 0,
                     cardinality: Cardinality::Optional,
                 },
                 FieldDef {
                     xml_name: "Items".to_owned(),
                     rust_name: "items".to_owned(),
                     type_ref: TypeRef::Named("ItemType".to_owned()),
+                    min_occurs: 0,
                     cardinality: Cardinality::Vec,
                 },
             ],
@@ -912,6 +986,7 @@ mod tests {
                             xml_name: "MsgId".to_owned(),
                             rust_name: "msg_id".to_owned(),
                             type_ref: TypeRef::Named("Max35Text".to_owned()),
+                            min_occurs: 1,
                             cardinality: Cardinality::Required,
                         }],
                     }),

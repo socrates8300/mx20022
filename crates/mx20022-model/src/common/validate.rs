@@ -292,3 +292,88 @@ mod tests {
         assert!(v.is_empty());
     }
 }
+
+/// Check a repeated element without building a path on the success path.
+pub(crate) fn check_occurrences(
+    path: &str,
+    element: &str,
+    count: usize,
+    min: usize,
+    max: usize,
+    violations: &mut Vec<ConstraintViolation>,
+) {
+    let (kind, message) = if count < min {
+        (
+            ConstraintKind::MinLength,
+            format!("expected at least {min} occurrences, got {count}"),
+        )
+    } else if count > max {
+        (
+            ConstraintKind::MaxLength,
+            format!("expected at most {max} occurrences, got {count}"),
+        )
+    } else {
+        return;
+    };
+    violations.push(ConstraintViolation {
+        path: format!("{path}/{element}"),
+        kind,
+        message,
+    });
+}
+
+/// Test the XML Schema decimal lexical form, excluding exponents and empty mantissas.
+#[must_use]
+pub fn is_decimal(value: &str) -> bool {
+    decimal_parts(value).is_some()
+}
+
+fn decimal_parts(value: &str) -> Option<(bool, &str, &str)> {
+    let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    if whole.is_empty() && fraction.is_empty()
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let whole = whole.trim_start_matches('0');
+    let fraction = fraction.trim_end_matches('0');
+    let negative = value.starts_with('-') && !(whole.is_empty() && fraction.is_empty());
+    Some((negative, whole, fraction))
+}
+
+/// Compare decimal strings exactly, without rounding large amounts to floating point.
+#[must_use]
+pub fn compare_decimal(left: &str, right: &str) -> Option<core::cmp::Ordering> {
+    let (neg, int, frac) = decimal_parts(left)?;
+    let (other_neg, other_int, other_frac) = decimal_parts(right)?;
+    let magnitude = (int.len(), int, frac).cmp(&(other_int.len(), other_int, other_frac));
+    Some(
+        other_neg
+            .cmp(&neg)
+            .then(if neg { magnitude.reverse() } else { magnitude }),
+    )
+}
+
+#[cfg(test)]
+mod decimal_tests {
+    use super::*;
+    use core::cmp::Ordering::{Equal, Greater, Less};
+
+    #[test]
+    fn exact_decimal_order() {
+        assert_eq!(compare_decimal("-0.0", "+0"), Some(Equal));
+        assert_eq!(compare_decimal(".02", "00.020000"), Some(Equal));
+        assert_eq!(compare_decimal("-10.", "-9.9"), Some(Less));
+        assert_eq!(
+            compare_decimal("9007199254740993.01", "9007199254740993"),
+            Some(Greater)
+        );
+        for invalid in ["", ".", "+", "1.1.1", "1,2", "1e5", "pizza"] {
+            assert!(!is_decimal(invalid));
+        }
+    }
+}
