@@ -4,6 +4,7 @@ use mx20022_model::common::ChoiceWrapper;
 use mx20022_model::generated::camt::camt_053_001_11 as camt053;
 
 use crate::mappings::error::{TranslationError, TranslationResult, TranslationWarnings};
+use crate::mt::fields::common::is_valid_iban;
 use crate::mt::fields::mt940::{Balance, Mt940, StatementLine};
 
 /// Translate an `Mt940` into a `camt.053.001.11` `Document`.
@@ -142,8 +143,9 @@ pub fn mt940_to_camt053(
 /// the raw MT940 `:25:` account ID string.
 fn build_account_id(account_id: &str) -> ChoiceWrapper<camt053::AccountIdentification4Choice> {
     let trimmed = account_id.trim();
-    // Check if it looks like an IBAN (country code prefix, >= 15 chars)
-    if is_iban_like(trimmed) {
+    // Only a structurally valid IBAN (with correct check digits) is labelled
+    // IBAN; everything else is a generic account identification.
+    if is_valid_iban(trimmed) {
         ChoiceWrapper::new(camt053::AccountIdentification4Choice::IBAN(
             camt053::IBAN2007Identifier(trimmed.to_string()),
         ))
@@ -156,16 +158,6 @@ fn build_account_id(account_id: &str) -> ChoiceWrapper<camt053::AccountIdentific
             },
         ))
     }
-}
-
-/// Heuristic IBAN check: two uppercase letters followed by digits, length 15-34.
-fn is_iban_like(s: &str) -> bool {
-    let chars: Vec<char> = s.chars().collect();
-    chars.len() >= 15
-        && chars.len() <= 34
-        && chars[0].is_ascii_uppercase()
-        && chars[1].is_ascii_uppercase()
-        && chars[2..].iter().all(char::is_ascii_alphanumeric)
 }
 
 /// Parse the statement / sequence number from the `:28C:` value.
@@ -241,11 +233,26 @@ fn build_entry(
         });
     }
 
-    let is_credit = sl.dc_mark == "C" || sl.dc_mark == "RC";
-    let cdt_dbt_ind = if is_credit {
-        camt053::CreditDebitCode::Crdt
-    } else {
-        camt053::CreditDebitCode::Dbit
+    // MT940 debit/credit marks: `RC` reverses a credit (net debit) and `RD`
+    // reverses a debit (net credit). Both set RvslInd so the reversal is not
+    // lost.
+    let (cdt_dbt_ind, rvsl_ind) = match sl.dc_mark.as_str() {
+        "C" => (camt053::CreditDebitCode::Crdt, None),
+        "D" => (camt053::CreditDebitCode::Dbit, None),
+        "RC" => (
+            camt053::CreditDebitCode::Dbit,
+            Some(camt053::TrueFalseIndicator(true)),
+        ),
+        "RD" => (
+            camt053::CreditDebitCode::Crdt,
+            Some(camt053::TrueFalseIndicator(true)),
+        ),
+        other => {
+            return Err(TranslationError::InvalidFieldValue {
+                field: ":61: dc_mark".into(),
+                detail: format!("expected C, D, RC or RD, got '{other}'"),
+            });
+        }
     };
 
     let amt = camt053::ActiveOrHistoricCurrencyAndAmount {
@@ -277,6 +284,20 @@ fn build_entry(
         .sts(sts)
         .val_dt(val_dt)
         .bk_tx_cd(bk_tx_cd);
+
+    if let Some(rvsl) = rvsl_ind {
+        builder = builder.rvsl_ind(rvsl);
+    }
+
+    if let Some(entry_date) = &sl.entry_date {
+        builder = builder.bookg_dt(ChoiceWrapper::new(camt053::DateAndDateTime2Choice::Dt(
+            camt053::ISODate(entry_date.clone()),
+        )));
+    }
+
+    if let Some(inst_ref) = &sl.institution_reference {
+        builder = builder.acct_svcr_ref(camt053::Max35Text(inst_ref.clone()));
+    }
 
     if let Some(info) = &sl.information {
         builder = builder.addtl_ntry_inf(camt053::Max500Text(info.clone()));
@@ -350,6 +371,84 @@ mod tests {
             entry.addtl_ntry_inf.as_ref().map(|s| s.0.as_str()),
             Some("Payment to supplier")
         );
+    }
+
+    #[test]
+    fn rc_mark_becomes_debit_with_reversal_indicator() {
+        let mut sl = StatementLine {
+            value_date: "2023-06-15".into(),
+            entry_date: None,
+            dc_mark: "RC".into(),
+            funds_code: None,
+            amount: "100.00".into(),
+            transaction_type: "NTRF".into(),
+            reference: "REF1".into(),
+            institution_reference: None,
+            supplementary: None,
+            information: None,
+        };
+        let entry = build_entry(&sl, "EUR").unwrap();
+        assert!(matches!(entry.cdt_dbt_ind, camt053::CreditDebitCode::Dbit));
+        assert_eq!(entry.rvsl_ind, Some(camt053::TrueFalseIndicator(true)));
+
+        sl.dc_mark = "RD".into();
+        let entry = build_entry(&sl, "EUR").unwrap();
+        assert!(matches!(entry.cdt_dbt_ind, camt053::CreditDebitCode::Crdt));
+        assert_eq!(entry.rvsl_ind, Some(camt053::TrueFalseIndicator(true)));
+    }
+
+    #[test]
+    fn plain_marks_have_no_reversal_indicator() {
+        let sl = StatementLine {
+            value_date: "2023-06-15".into(),
+            entry_date: None,
+            dc_mark: "C".into(),
+            funds_code: None,
+            amount: "100.00".into(),
+            transaction_type: "NTRF".into(),
+            reference: "REF1".into(),
+            institution_reference: None,
+            supplementary: None,
+            information: None,
+        };
+        let entry = build_entry(&sl, "EUR").unwrap();
+        assert!(matches!(entry.cdt_dbt_ind, camt053::CreditDebitCode::Crdt));
+        assert_eq!(entry.rvsl_ind, None);
+    }
+
+    #[test]
+    fn entry_date_maps_to_booking_date_and_inst_ref_to_acct_svcr_ref() {
+        let sl = StatementLine {
+            value_date: "2023-06-15".into(),
+            entry_date: Some("2023-06-14".into()),
+            dc_mark: "D".into(),
+            funds_code: None,
+            amount: "100.00".into(),
+            transaction_type: "NTRF".into(),
+            reference: "REF1".into(),
+            institution_reference: Some("INSTREF001".into()),
+            supplementary: None,
+            information: None,
+        };
+        let entry = build_entry(&sl, "EUR").unwrap();
+        let bookg = entry.bookg_dt.expect("booking date mapped");
+        match bookg.inner {
+            camt053::DateAndDateTime2Choice::Dt(d) => assert_eq!(d.0, "2023-06-14"),
+            other => panic!("expected Dt, got {other:?}"),
+        }
+        assert_eq!(
+            entry.acct_svcr_ref.as_ref().map(|r| r.0.as_str()),
+            Some("INSTREF001")
+        );
+    }
+
+    #[test]
+    fn non_iban_account_id_is_labelled_othr() {
+        let id = build_account_id("12345678");
+        assert!(matches!(
+            id.inner,
+            camt053::AccountIdentification4Choice::Othr(_)
+        ));
     }
 
     #[test]

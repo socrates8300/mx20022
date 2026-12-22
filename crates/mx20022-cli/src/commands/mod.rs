@@ -2,6 +2,7 @@
 
 pub mod codegen;
 pub mod inspect;
+pub mod schema_check;
 pub mod translate;
 pub mod validate;
 mod xml_extract;

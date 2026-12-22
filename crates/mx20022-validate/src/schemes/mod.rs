@@ -45,7 +45,7 @@ mod pacs008;
 mod raw;
 pub mod sepa;
 
-use std::{any::Any, borrow::Cow};
+use std::any::Any;
 
 use mx20022_model::generated::pacs::pacs_008_001_13;
 use mx20022_parse::envelope::parse_namespace;
@@ -98,6 +98,18 @@ pub trait SchemeValidator: Send + Sync {
     /// XML namespace (e.g. `"pacs.008.001.13"`).  The validator is responsible
     /// for deriving the short type and returning early for unsupported types.
     fn validate(&self, xml: &str, message_type: &str) -> ValidationResult;
+
+    /// Whether this scheme implements field-level rules for the message type.
+    ///
+    /// The built-in schemes only implement field rules for `pacs.008`
+    /// (typed for `.001.13`, version-neutral for older versions). Other
+    /// supported types receive envelope-level raw checks only. Callers use
+    /// this to refuse a false "OK" when a scheme cannot actually check the
+    /// message's fields.
+    fn has_field_rules(&self, message_type: &str) -> bool {
+        let short = short_message_type(message_type);
+        short == "pacs.008" && self.supported_messages().contains(&short.as_str())
+    }
 
     /// Validate a typed (deserialized) message against this scheme's rules.
     ///
@@ -190,7 +202,7 @@ where
         return result;
     }
 
-    let typed_xml = match document_for_typed_validation(document_xml) {
+    let typed_xml = match mx20022_parse::de::strip_opaque_envelopes(document_xml) {
         Ok(document) => document,
         Err(error) => return with_scheme_parse(result, &error),
     };
@@ -210,82 +222,6 @@ where
     };
     result.merge(typed_result);
     result
-}
-
-/// Build the XML view consumed by the generated type.
-///
-/// ISO 20022 supplementary envelopes accept `##any`, while the generated
-/// model represents that payload as a string. `quick-xml` cannot deserialize
-/// nested elements into that string. Scheme rules do not inspect supplementary
-/// data, so remove only the opaque contents of `SplmtryData/Envlp`, allocating
-/// when such content exists and otherwise retaining the borrowed Document.
-fn document_for_typed_validation(document: &str) -> Result<Cow<'_, str>, ParseError> {
-    let mut reader = quick_xml::Reader::from_str(document);
-    let mut stack = Vec::<String>::new();
-    let mut active_envelope: Option<(usize, usize)> = None;
-    let mut opaque_ranges = Vec::<(usize, usize)>::new();
-
-    loop {
-        let event_start = usize::try_from(reader.buffer_position()).map_err(|_| {
-            ParseError::InvalidEnvelope(
-                "Document position exceeds addressable input size".to_owned(),
-            )
-        })?;
-        let event = reader.read_event().map_err(|error| {
-            ParseError::InvalidEnvelope(format!("malformed Document XML: {error}"))
-        })?;
-
-        match event {
-            Event::Start(element) => {
-                let local_name = element.local_name().as_ref().to_owned();
-                if active_envelope.is_none()
-                    && local_name == "Envlp"
-                    && stack
-                        .last()
-                        .is_some_and(|parent| parent.as_str() == "SplmtryData")
-                {
-                    let content_start =
-                        usize::try_from(reader.buffer_position()).map_err(|_| {
-                            ParseError::InvalidEnvelope(
-                                "Document position exceeds addressable input size".to_owned(),
-                            )
-                        })?;
-                    active_envelope = Some((stack.len(), content_start));
-                }
-                stack.push(local_name);
-            }
-            Event::End(_) => {
-                let Some(depth) = stack.len().checked_sub(1) else {
-                    return Err(ParseError::InvalidEnvelope(
-                        "Document contains an unmatched closing element".to_owned(),
-                    ));
-                };
-                if let Some((envelope_depth, content_start)) = active_envelope {
-                    if envelope_depth == depth {
-                        opaque_ranges.push((content_start, event_start));
-                        active_envelope = None;
-                    }
-                }
-                stack.pop();
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-
-    if opaque_ranges.is_empty() {
-        return Ok(Cow::Borrowed(document));
-    }
-
-    let mut view = String::with_capacity(document.len());
-    let mut cursor = 0usize;
-    for (start, end) in opaque_ranges {
-        view.push_str(&document[cursor..start]);
-        view.push_str("supplementary-data-omitted-for-scheme-validation");
-        cursor = end;
-    }
-    view.push_str(&document[cursor..]);
-    Ok(Cow::Owned(view))
 }
 
 /// Read the namespace bound to the `Document` element in the original XML.

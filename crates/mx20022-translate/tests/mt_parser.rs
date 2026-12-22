@@ -227,9 +227,13 @@ fn test_mt202_fields() {
     assert_eq!(mt.currency, "USD");
     assert_eq!(mt.amount, "50000.00");
 
-    // :58A: stored as raw name (no leading '/')
+    // :58A: is option A — the value is a BIC, not a name.
+    assert!(mt.beneficiary_institution.name.is_none());
     assert_eq!(
-        mt.beneficiary_institution.name.as_deref(),
+        mt.beneficiary_institution
+            .account
+            .as_ref()
+            .and_then(|a| a.bic.as_deref()),
         Some("CHASUS33XXX")
     );
 }

@@ -270,10 +270,11 @@ All code must pass `cargo check`, `cargo test`, `cargo clippy -- -D warnings`,
 and `cargo fmt --check` before merge.
 
 CI is **Walden CI**, not GitHub Actions — the repo carries no workflow files.
-The gate is declared in [`ci-walden/interface.json`](ci-walden/interface.json)
-and executed by [`ci-walden/tenant.sh`](ci-walden/tenant.sh); a push to a
-watched branch posts a `ci-walden/full-pipeline` commit status. Run the same
-gate locally with `bash ci-walden/tenant.sh` or `just ci`.
+The gate is declared in [`verify.json`](verify.json) and executed by
+[`ci-walden/desk.sh`](ci-walden/desk.sh); a push to a watched branch books a
+`ci-walden/full-pipeline` check run. Run the same gate locally with
+`bash ci-walden/desk.sh verify` (fast lane: `bash ci-walden/desk.sh gate`)
+or `just ci`.
 
 The declared MSRV is 1.86.0. Walden CI runs the repository's gate on the
 runner image's Rust toolchain, so check the 1.86 floor explicitly with

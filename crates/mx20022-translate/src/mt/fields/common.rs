@@ -68,6 +68,12 @@ pub struct PartyInfo {
 /// Returns [`MtError::InvalidFieldValue`] when the string is shorter than
 /// four characters or the currency code is not exactly three letters.
 pub fn parse_amount(s: &str) -> Result<Amount, MtError> {
+    if !s.is_ascii() {
+        return Err(MtError::InvalidFieldValue {
+            tag: "amount".into(),
+            detail: format!("non-ASCII character in amount '{s}'"),
+        });
+    }
     if s.len() < 4 {
         return Err(MtError::InvalidFieldValue {
             tag: "amount".into(),
@@ -84,7 +90,22 @@ pub fn parse_amount(s: &str) -> Result<Amount, MtError> {
     }
 
     let raw_amount = &s[3..];
-    let value = raw_amount.replace(',', ".");
+    if raw_amount.is_empty()
+        || !raw_amount.bytes().all(|b| b.is_ascii_digit() || b == b',')
+        || raw_amount.matches(',').count() > 1
+        || raw_amount.starts_with(',')
+    {
+        return Err(MtError::InvalidFieldValue {
+            tag: "amount".into(),
+            detail: format!("invalid SWIFT amount '{raw_amount}'"),
+        });
+    }
+    let mut value = raw_amount.replace(',', ".");
+    // SWIFT allows a trailing comma with no decimals ("1000,"); normalise
+    // to a plain integer string.
+    if value.ends_with('.') {
+        value.pop();
+    }
 
     Ok(Amount { currency, value })
 }
@@ -155,7 +176,9 @@ pub fn parse_date_mmdd(year: u32, s: &str) -> Result<String, MtError> {
 /// Parse a SWIFT account identification string.
 ///
 /// Recognised prefixes:
-/// - `/IBAN` — a single leading `/` followed by the IBAN.
+/// - `/IBAN` — a single leading `/` followed by a valid IBAN (shape and
+///   ISO 7064 mod-97 check digits). Anything else after `/` is stored as a
+///   raw account number.
 /// - `//BIC/ACCT` — double leading `//` means a BIC, followed by `/` and the
 ///   account number.
 /// - Anything else is stored as a raw account number.
@@ -176,12 +199,24 @@ pub fn parse_account(s: &str) -> Result<Account, MtError> {
             })
         }
     } else if let Some(rest) = s.strip_prefix('/') {
-        // /IBAN  (most common in MT103/MT940)
-        Ok(Account {
-            iban: Some(rest.to_string()),
-            bic: None,
-            account: None,
-        })
+        // /IBAN when the value is a valid IBAN; otherwise a plain account.
+        if is_valid_iban(rest) {
+            Ok(Account {
+                iban: Some(rest.to_string()),
+                bic: None,
+                account: None,
+            })
+        } else {
+            Ok(Account {
+                iban: None,
+                bic: None,
+                account: if rest.is_empty() {
+                    None
+                } else {
+                    Some(rest.to_string())
+                },
+            })
+        }
     } else {
         Ok(Account {
             iban: None,
@@ -189,6 +224,38 @@ pub fn parse_account(s: &str) -> Result<Account, MtError> {
             account: Some(s.to_string()),
         })
     }
+}
+
+/// Check whether `s` is a structurally valid IBAN with correct check digits.
+///
+/// Validates length (15–34), the two-letter country prefix, two check
+/// digits, alphanumeric body, and the ISO 7064 mod-97-10 checksum.
+#[must_use]
+pub fn is_valid_iban(s: &str) -> bool {
+    let len = s.len();
+    if !(15..=34).contains(&len) {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    if !bytes[0].is_ascii_uppercase()
+        || !bytes[1].is_ascii_uppercase()
+        || !bytes[2].is_ascii_digit()
+        || !bytes[3].is_ascii_digit()
+        || !bytes[4..].iter().all(u8::is_ascii_alphanumeric)
+    {
+        return false;
+    }
+
+    // Mod-97 over the BBAN followed by the rearranged country + check digits.
+    let mut remainder: u32 = 0;
+    for &byte in bytes[4..].iter().chain(bytes[..4].iter()) {
+        if byte.is_ascii_digit() {
+            remainder = (remainder * 10 + u32::from(byte - b'0')) % 97;
+        } else {
+            remainder = (remainder * 100 + u32::from(byte - b'A') + 10) % 97;
+        }
+    }
+    remainder == 1
 }
 
 // ---------------------------------------------------------------------------
@@ -243,6 +310,67 @@ pub fn parse_party_value(value: &str) -> PartyInfo {
     parse_party_lines(&lines)
 }
 
+/// Parse a party field, honouring the SWIFT option letter in the tag.
+///
+/// Option `A` fields (`:50A:`, `:57A:`, `:58A:`, …) carry an optional
+/// `/account` line followed by a BIC line. The BIC is stored on
+/// [`Account::bic`] so institution mappings can emit `BICFI` instead of
+/// mistaking it for a name. All other options use the generic name/address
+/// layout.
+pub fn parse_party_field(tag: &str, value: &str) -> PartyInfo {
+    if tag.ends_with('A') {
+        parse_option_a_party(value)
+    } else {
+        parse_party_value(value)
+    }
+}
+
+/// Parse an option-A party value: `[/account]` line then a BIC line.
+fn parse_option_a_party(value: &str) -> PartyInfo {
+    let lines: Vec<&str> = value.lines().collect();
+
+    let mut account: Option<Account> = None;
+    let mut bic_index = 0usize;
+    if let Some(first) = lines.first() {
+        if first.starts_with('/') {
+            account = parse_account(first).ok();
+            bic_index = 1;
+        }
+    }
+
+    let bic = lines
+        .get(bic_index)
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .map(str::to_string);
+
+    let account = match (account, bic) {
+        (Some(mut acct), Some(bic)) => {
+            acct.bic = Some(bic);
+            Some(acct)
+        }
+        (None, Some(bic)) => Some(Account {
+            iban: None,
+            bic: Some(bic),
+            account: None,
+        }),
+        (acct, None) => acct,
+    };
+
+    // Option A has no address lines; keep any extras so mappings can warn
+    // about them rather than silently dropping content.
+    let address_lines = lines
+        .get(bic_index + 1..)
+        .map(|ls| ls.iter().map(|l| (*l).to_string()).collect())
+        .unwrap_or_default();
+
+    PartyInfo {
+        account,
+        name: None,
+        address_lines,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Shared field lookup + parsing helpers
 // ---------------------------------------------------------------------------
@@ -265,6 +393,12 @@ pub(crate) fn require_field<'a>(
 ///
 /// Returns `(date, currency, amount)` on success.
 pub(crate) fn parse_32a(s: &str, tag: &str) -> Result<(String, String, String), MtError> {
+    if !s.is_ascii() {
+        return Err(MtError::InvalidFieldValue {
+            tag: tag.to_string(),
+            detail: format!("non-ASCII character in '{s}'"),
+        });
+    }
     if s.len() < 10 {
         return Err(MtError::InvalidFieldValue {
             tag: tag.to_string(),
@@ -336,6 +470,89 @@ mod tests {
         let a = parse_account("/DE89370400440532013000").unwrap();
         assert_eq!(a.iban.as_deref(), Some("DE89370400440532013000"));
         assert!(a.bic.is_none());
+    }
+
+    #[test]
+    fn parse_account_returns_othr_for_non_iban_number() {
+        let a = parse_account("/12345678").unwrap();
+        assert!(a.iban.is_none(), "plain account number is not an IBAN");
+        assert_eq!(a.account.as_deref(), Some("12345678"));
+    }
+
+    #[test]
+    fn parse_account_returns_othr_for_iban_with_bad_check_digits() {
+        // DE00… has the right shape but fails the mod-97 check.
+        let a = parse_account("/DE00370400440532013000").unwrap();
+        assert!(a.iban.is_none());
+        assert_eq!(a.account.as_deref(), Some("DE00370400440532013000"));
+    }
+
+    #[test]
+    fn is_valid_iban_accepts_known_good_ibans() {
+        assert!(is_valid_iban("DE89370400440532013000"));
+        assert!(is_valid_iban("GB29NWBK60161331926819"));
+        assert!(is_valid_iban("NL91ABNA0417164300"));
+    }
+
+    #[test]
+    fn is_valid_iban_rejects_bad_shape_or_checksum() {
+        assert!(!is_valid_iban("12345678"));
+        assert!(!is_valid_iban("DE89370400440532013001")); // bad check digits
+        assert!(!is_valid_iban("DE8937040044053201300")); // too short
+        assert!(!is_valid_iban("de89370400440532013000")); // lowercase country
+    }
+
+    #[test]
+    fn parse_party_field_option_a_stores_bic_not_name() {
+        let p = parse_party_field("57A", "CHASUS33");
+        assert!(p.name.is_none(), "BIC must not be parsed as a name");
+        assert_eq!(
+            p.account.as_ref().and_then(|a| a.bic.as_deref()),
+            Some("CHASUS33")
+        );
+    }
+
+    #[test]
+    fn parse_party_field_option_a_keeps_account_and_bic() {
+        let p = parse_party_field("58A", "/12345678\nCHASUS33XXX");
+        let acct = p.account.as_ref().expect("account present");
+        assert_eq!(acct.account.as_deref(), Some("12345678"));
+        assert_eq!(acct.bic.as_deref(), Some("CHASUS33XXX"));
+        assert!(p.name.is_none());
+    }
+
+    #[test]
+    fn parse_party_field_option_a_keeps_iban_and_bic() {
+        let p = parse_party_field("50A", "/DE89370400440532013000\nBANKDEFFXXX");
+        let acct = p.account.as_ref().expect("account present");
+        assert_eq!(acct.iban.as_deref(), Some("DE89370400440532013000"));
+        assert_eq!(acct.bic.as_deref(), Some("BANKDEFFXXX"));
+    }
+
+    #[test]
+    fn parse_party_field_option_k_keeps_name_and_address() {
+        let p = parse_party_field("50K", "/DE89370400440532013000\nJOHN DOE\n123 MAIN ST");
+        assert_eq!(p.name.as_deref(), Some("JOHN DOE"));
+        assert_eq!(p.address_lines, vec!["123 MAIN ST"]);
+    }
+
+    #[test]
+    fn parse_amount_rejects_non_ascii() {
+        assert!(parse_amount("€UR1000,00").is_err());
+        assert!(parse_amount("EUR10€0,00").is_err());
+    }
+
+    #[test]
+    fn parse_amount_normalises_trailing_comma() {
+        let a = parse_amount("USD1000,").unwrap();
+        assert_eq!(a.value, "1000");
+    }
+
+    #[test]
+    fn parse_amount_rejects_non_numeric_value() {
+        assert!(parse_amount("USD10A0,00").is_err());
+        assert!(parse_amount("USD,50").is_err());
+        assert!(parse_amount("USD10,00,00").is_err());
     }
 
     #[test]

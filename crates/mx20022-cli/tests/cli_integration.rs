@@ -765,3 +765,168 @@ fn translate_nonexistent_file_exits_nonzero() {
         "translate on missing file should exit non-zero"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests: schema constraints, scheme coverage, translate safety
+// ---------------------------------------------------------------------------
+
+fn run_validate_xml(name: &str, xml: &str, scheme: Option<&str>) -> Output {
+    let path = std::env::temp_dir().join(format!("mx20022-cli-{name}-{}.xml", std::process::id()));
+    std::fs::write(&path, xml).expect("temporary XML fixture should be writable");
+    let mut cmd = Command::new(bin_path());
+    cmd.arg("validate").arg(&path);
+    if let Some(s) = scheme {
+        cmd.args(["--scheme", s]);
+    }
+    let output = cmd.output().expect("failed to run mx20022-cli");
+    let _ = std::fs::remove_file(path);
+    output
+}
+
+#[test]
+fn validate_rejects_schema_constraint_violation() {
+    let fixture =
+        std::fs::read_to_string(testdata("xml/pacs/pacs_008_001_13_minimal.xml")).unwrap();
+    let long_id = "M".repeat(60);
+    let xml = fixture.replace(
+        "<MsgId>PACS008-20240101-001</MsgId>",
+        &format!("<MsgId>{long_id}</MsgId>"),
+    );
+    let output = run_validate_xml("schema-constraint", &xml, None);
+    assert!(
+        !output.status.success(),
+        "60-char MsgId must fail validation, stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("SCHEMA_CONSTRAINT"),
+        "expected SCHEMA_CONSTRAINT finding, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn validate_rejects_undeserializable_known_message() {
+    let fixture =
+        std::fs::read_to_string(testdata("xml/pacs/pacs_008_001_13_minimal.xml")).unwrap();
+    let xml = fixture.replace("<NbOfTxs>1</NbOfTxs>", "");
+    let output = run_validate_xml("schema-parse", &xml, None);
+    assert!(
+        !output.status.success(),
+        "missing NbOfTxs must fail validation"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("SCHEMA_PARSE"),
+        "expected SCHEMA_PARSE finding, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn validate_scheme_without_field_rules_errors() {
+    let fixture =
+        std::fs::read_to_string(testdata("xml/pain/pain_001_001_11_minimal.xml")).unwrap();
+    let output = run_validate_xml("sepa-pain001", &fixture, Some("sepa"));
+    assert!(
+        !output.status.success(),
+        "SEPA has no pain.001 field rules; must not report OK"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no field rules"),
+        "expected scheme-no-rules error, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn translate_output_carries_namespace_and_passes_validate() {
+    let out_path =
+        std::env::temp_dir().join(format!("mx20022-cli-ns-out-{}.xml", std::process::id()));
+    let output = Command::new(bin_path())
+        .args([
+            "translate",
+            &testdata("mt/mt103.txt").to_string_lossy(),
+            "--to",
+            "pacs008",
+            "--creation-time",
+            "2024-01-01T10:00:00Z",
+            "--output",
+            &out_path.to_string_lossy(),
+        ])
+        .output()
+        .expect("failed to run mx20022-cli");
+    assert!(
+        output.status.success(),
+        "translate should succeed, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let xml = std::fs::read_to_string(&out_path).unwrap();
+    let _ = std::fs::remove_file(&out_path);
+    assert!(
+        xml.contains("<Document xmlns=\"urn:iso:std:iso:20022:tech:xsd:pacs.008.001.13\">"),
+        "translated output must carry the schema namespace"
+    );
+
+    let vpath = std::env::temp_dir().join(format!(
+        "mx20022-cli-ns-validate-{}.xml",
+        std::process::id()
+    ));
+    std::fs::write(&vpath, &xml).unwrap();
+    let validate = Command::new(bin_path())
+        .arg("validate")
+        .arg(&vpath)
+        .output()
+        .expect("failed to run mx20022-cli validate");
+    let _ = std::fs::remove_file(&vpath);
+    assert!(
+        validate.status.success(),
+        "our own translate output must pass our own validate, stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&validate.stdout),
+        String::from_utf8_lossy(&validate.stderr)
+    );
+}
+
+#[test]
+fn translate_rejects_wrong_message_version() {
+    let fixture =
+        std::fs::read_to_string(testdata("xml/pacs/pacs_008_001_13_minimal.xml")).unwrap();
+    let xml = fixture.replace("pacs.008.001.13", "pacs.008.001.08");
+    let path =
+        std::env::temp_dir().join(format!("mx20022-cli-wrongver-{}.xml", std::process::id()));
+    std::fs::write(&path, xml).unwrap();
+    let output = Command::new(bin_path())
+        .args(["translate", &path.to_string_lossy(), "--to", "mt103"])
+        .output()
+        .expect("failed to run mx20022-cli");
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        !output.status.success(),
+        "version mismatch must fail the translation"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("pacs.008.001.08") && stderr.contains("pacs.008.001.13"),
+        "error must name both versions, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn translate_rejects_newline_field_injection() {
+    let fixture =
+        std::fs::read_to_string(testdata("xml/pacs/pacs_008_001_13_minimal.xml")).unwrap();
+    let xml = fixture.replace(
+        "<EndToEndId>E2E-20240101-001</EndToEndId>",
+        "<EndToEndId>REF1\n:32A:240101USD999999,00</EndToEndId>",
+    );
+    let path = std::env::temp_dir().join(format!("mx20022-cli-inject-{}.xml", std::process::id()));
+    std::fs::write(&path, xml).unwrap();
+    let output = Command::new(bin_path())
+        .args(["translate", &path.to_string_lossy(), "--to", "mt103"])
+        .output()
+        .expect("failed to run mx20022-cli");
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        !output.status.success(),
+        "newline injection in EndToEndId must fail the translation"
+    );
+}

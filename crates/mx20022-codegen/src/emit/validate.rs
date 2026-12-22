@@ -632,6 +632,9 @@ fn emit_iso_message(type_name: &str, root_xml_name: &str, namespace: &str) -> To
             fn root_path(&self) -> &'static str {
                 #root_path
             }
+            fn xml_namespace(&self) -> &'static str {
+                #namespace
+            }
         }
     }
 }

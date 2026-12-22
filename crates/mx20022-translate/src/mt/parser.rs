@@ -33,6 +33,15 @@ fn field_tag_re() -> &'static Regex {
 pub fn parse(input: &str) -> Result<MtMessage, MtError> {
     let input = input.trim();
 
+    // SWIFT FIN text is ASCII-only. Reject non-ASCII up front so no
+    // downstream byte-index slicing can panic on a multi-byte character.
+    if !input.is_ascii() {
+        return Err(MtError::InvalidFieldValue {
+            tag: "message".into(),
+            detail: "SWIFT MT messages must be ASCII; non-ASCII character found".into(),
+        });
+    }
+
     let raw_blocks = extract_blocks(input)?;
 
     let block1 = raw_blocks.get(&1).map(|s| parse_block1(s)).transpose()?;

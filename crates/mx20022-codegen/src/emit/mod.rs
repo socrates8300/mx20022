@@ -86,10 +86,22 @@ pub fn emit(graph: &TypeGraph) -> String {
         #![doc = #doc]
     });
 
+    // Root element XML names, so document types whose XSD root element name
+    // differs from the Rust type name (e.g. AppHdr) serialize correctly.
+    let root_names: std::collections::HashMap<&str, &str> = graph
+        .root_elements
+        .iter()
+        .map(|r| (r.type_name.as_str(), r.xml_name.as_str()))
+        .collect();
+
     for type_def in graph.types.values() {
         let type_tokens = match type_def {
             TypeDef::Struct(d) => {
-                let mut ts = structs::emit_struct(d, &choice_types);
+                let mut ts = structs::emit_struct_with_root(
+                    d,
+                    &choice_types,
+                    root_names.get(d.name.as_str()).copied(),
+                );
                 ts.extend(builders::emit_builder(d, &choice_types));
                 ts
             }

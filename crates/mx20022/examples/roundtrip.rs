@@ -34,7 +34,7 @@ fn main() {
     }
 
     // Show the intermediate XML.
-    let xml = ser::to_string(&fwd.message).expect("serialization failed");
+    let xml = ser::to_string_message(&fwd.message).expect("serialization failed");
     println!("\n=== Intermediate pacs.008 XML ({} bytes) ===", xml.len());
     let preview_len = xml.len().min(600);
     println!("{}", &xml[..preview_len]);

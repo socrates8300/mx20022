@@ -929,9 +929,8 @@ testdata/
 
 - **553 tests** (547 pass, 3 ignored, 0 fail as of v0.4)
 - **Zero TODO/FIXME/unimplemented** in codebase
-- CI is Walden CI (`ci-walden/full-pipeline`), driven by
-  `ci-walden/interface.json` and `ci-walden/tenant.sh`; the repo carries no
-  GitHub Actions workflows
+- CI is Walden CI (`ci-walden/full-pipeline`), driven by `verify.json` and
+  `ci-walden/desk.sh`; the repo carries no GitHub Actions workflows
 
 ---
 

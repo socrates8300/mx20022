@@ -57,7 +57,7 @@ fn main() {
     // -----------------------------------------------------------------------
     // Step 4: serialize the pacs.008 document back to XML
     // -----------------------------------------------------------------------
-    let xml = ser::to_string(&result.message).expect("serialization failed");
+    let xml = ser::to_string_message(&result.message).expect("serialization failed");
 
     println!("\n--- Generated pacs.008 XML ({} bytes) ---", xml.len());
     // Print a truncated preview so output stays readable.

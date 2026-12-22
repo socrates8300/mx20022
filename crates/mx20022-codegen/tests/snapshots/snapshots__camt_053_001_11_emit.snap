@@ -1,6 +1,5 @@
 ---
 source: crates/mx20022-codegen/tests/snapshots.rs
-assertion_line: 62
 expression: code
 ---
 /*! Generated from ISO 20022 XSD schema.
@@ -29731,5 +29730,8 @@ impl crate::common::validate::IsoMessage for Document {
     }
     fn root_path(&self) -> &'static str {
         "/Document"
+    }
+    fn xml_namespace(&self) -> &'static str {
+        "urn:iso:std:iso:20022:tech:xsd:camt.053.001.11"
     }
 }

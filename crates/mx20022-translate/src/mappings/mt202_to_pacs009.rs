@@ -1,9 +1,10 @@
 //! Translation from MT202 Bank-to-Bank Credit Transfer to pacs.009.001.10.
 
+use mx20022_model::common::ChoiceWrapper;
 use mx20022_model::generated::pacs::pacs_009_001_10 as pacs009;
 
 use crate::mappings::error::{TranslationError, TranslationResult, TranslationWarnings};
-use crate::mt::fields::common::PartyInfo;
+use crate::mt::fields::common::{Account, PartyInfo};
 use crate::mt::fields::mt202::Mt202;
 
 /// Translate an `Mt202` into a `pacs.009.001.10` `Document`.
@@ -73,13 +74,24 @@ pub fn mt202_to_pacs009(
     // ------------------------------------------------------------------
 
     // ------------------------------------------------------------------
-    // CdtrAgt — not directly represented; beneficiary institution goes to Cdtr
+    // CdtrAgt (account with institution — :57A/B/D:)
     // ------------------------------------------------------------------
+    let cdtr_agt = mt202
+        .account_with_institution
+        .as_ref()
+        .map(party_info_to_fi6);
 
     // ------------------------------------------------------------------
     // Cdtr (beneficiary institution — :58A/D:)
     // ------------------------------------------------------------------
     let cdtr = party_info_to_fi6(&mt202.beneficiary_institution);
+
+    // :58A: account line → CdtrAcct
+    let cdtr_acct = mt202
+        .beneficiary_institution
+        .account
+        .as_ref()
+        .and_then(account_to_cash_account);
 
     // ------------------------------------------------------------------
     // IntrmyAgt1 (intermediary — :56A/D:)
@@ -129,10 +141,10 @@ pub fn mt202_to_pacs009(
         dbtr_acct: None,
         dbtr_agt: None,
         dbtr_agt_acct: None,
-        cdtr_agt: None,
+        cdtr_agt,
         cdtr_agt_acct: None,
         cdtr,
-        cdtr_acct: None,
+        cdtr_acct,
         ultmt_cdtr: None,
         instr_for_cdtr_agt: vec![],
         instr_for_nxt_agt: vec![],
@@ -203,6 +215,39 @@ fn empty_fi6() -> pacs009::BranchAndFinancialInstitutionIdentification6 {
     }
 }
 
+/// Convert an MT [`Account`] to a `pacs.009` `CashAccount40`.
+///
+/// Returns `None` when the account carries no usable identifier.
+fn account_to_cash_account(acct: &Account) -> Option<pacs009::CashAccount40> {
+    let id_choice = acct
+        .iban
+        .as_ref()
+        .map(|iban| {
+            ChoiceWrapper::new(pacs009::AccountIdentification4Choice::IBAN(
+                pacs009::IBAN2007Identifier(iban.clone()),
+            ))
+        })
+        .or_else(|| {
+            acct.account.as_ref().map(|raw| {
+                ChoiceWrapper::new(pacs009::AccountIdentification4Choice::Othr(
+                    pacs009::GenericAccountIdentification1 {
+                        id: pacs009::Max34Text(raw.clone()),
+                        schme_nm: None,
+                        issr: None,
+                    },
+                ))
+            })
+        });
+
+    id_choice.map(|id| pacs009::CashAccount40 {
+        id: Some(id),
+        tp: None,
+        ccy: None,
+        nm: None,
+        prxy: None,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
@@ -243,15 +288,54 @@ mod tests {
     }
 
     #[test]
-    fn test_mt202_to_pacs009_cdtr_name() {
+    fn cdtr_option_a_bic_maps_to_bicfi_not_name() {
         let msg = parse(MT202_RAW).unwrap();
         let mt202 = parse_mt202(&msg.block4).unwrap();
         let result = mt202_to_pacs009(&mt202, "MSG002", "2023-06-15T10:00:00").unwrap();
         let tx = &result.message.fi_cdt_trf.cdt_trf_tx_inf[0];
-        // :58A: has value "CHASUS33XXX" which is parsed as a name (no leading /)
+        assert_eq!(
+            tx.cdtr.fin_instn_id.bicfi.as_ref().map(|b| b.0.as_str()),
+            Some("CHASUS33XXX")
+        );
         assert!(
-            tx.cdtr.fin_instn_id.nm.as_ref().map(|n| n.0.as_str()) == Some("CHASUS33XXX")
-                || tx.cdtr.fin_instn_id.bicfi.is_some()
+            tx.cdtr.fin_instn_id.nm.is_none(),
+            "BIC must not land in the name field"
+        );
+    }
+
+    #[test]
+    fn account_with_institution_maps_to_cdtr_agt() {
+        let raw = MT202_RAW.replace(":58A:CHASUS33XXX", ":57A:CHASUS33XXX\n:58A:CHASUS33XXX");
+        let msg = parse(&raw).unwrap();
+        let mt202 = parse_mt202(&msg.block4).unwrap();
+        let result = mt202_to_pacs009(&mt202, "MSG003", "2023-06-15T10:00:00").unwrap();
+        let tx = &result.message.fi_cdt_trf.cdt_trf_tx_inf[0];
+        let cdtr_agt = tx.cdtr_agt.as_ref().expect(":57A: mapped to CdtrAgt");
+        assert_eq!(
+            cdtr_agt.fin_instn_id.bicfi.as_ref().map(|b| b.0.as_str()),
+            Some("CHASUS33XXX")
+        );
+    }
+
+    #[test]
+    fn beneficiary_account_maps_to_cdtr_acct() {
+        let raw = MT202_RAW.replace(":58A:CHASUS33XXX", ":58A:/12345678\nCHASUS33XXX");
+        let msg = parse(&raw).unwrap();
+        let mt202 = parse_mt202(&msg.block4).unwrap();
+        let result = mt202_to_pacs009(&mt202, "MSG004", "2023-06-15T10:00:00").unwrap();
+        let tx = &result.message.fi_cdt_trf.cdt_trf_tx_inf[0];
+        let acct = tx.cdtr_acct.as_ref().expect(":58A: account mapped");
+        if let Some(ChoiceWrapper {
+            inner: pacs009::AccountIdentification4Choice::Othr(othr),
+        }) = &acct.id
+        {
+            assert_eq!(othr.id.0, "12345678");
+        } else {
+            panic!("expected Othr account");
+        }
+        assert_eq!(
+            tx.cdtr.fin_instn_id.bicfi.as_ref().map(|b| b.0.as_str()),
+            Some("CHASUS33XXX")
         );
     }
 }

@@ -29,11 +29,11 @@ const MT103_RAW: &str = "\
 :20:REFERENCE123
 :23B:CRED
 :32A:230615EUR1000,50
-:52A:BANKBEBBAXXX
+:52A:BANKBEBBXXX
 :50K:/DE89370400440532013000
 JOHN DOE
 123 MAIN STREET
-:57A:BANKDEFFXXXX
+:57A:BANKDEFFXXX
 :59:/GB29NWBK60161331926819
 JANE SMITH
 456 HIGH STREET
@@ -49,7 +49,7 @@ const MT202_RAW: &str = "\
 :20:TXN-REF-202-001
 :21:REL-REF-001
 :32A:230615USD50000,00
-:52A:BANKBEBBAXXX
+:52A:BANKBEBBXXX
 :58A:CHASUS33XXX
 -}{5:{CHK:DEF12345678}}";
 
@@ -196,6 +196,32 @@ fn test_mt103_roundtrip() {
     assert_eq!(reparsed.currency, mt103.currency);
     assert_eq!(reparsed.value_date, mt103.value_date);
     assert_eq!(reparsed.details_of_charges, mt103.details_of_charges);
+
+    // Parties, accounts and BICs must survive the round trip.
+    assert_eq!(
+        reparsed.ordering_customer.name,
+        mt103.ordering_customer.name
+    );
+    assert_eq!(
+        reparsed.ordering_customer.account,
+        mt103.ordering_customer.account
+    );
+    assert_eq!(
+        reparsed.ordering_customer.address_lines,
+        mt103.ordering_customer.address_lines
+    );
+    assert_eq!(reparsed.beneficiary.name, mt103.beneficiary.name);
+    assert_eq!(reparsed.beneficiary.account, mt103.beneficiary.account);
+    assert_eq!(
+        reparsed.beneficiary.address_lines,
+        mt103.beneficiary.address_lines
+    );
+    assert_eq!(reparsed.ordering_institution, mt103.ordering_institution);
+    assert_eq!(
+        reparsed.account_with_institution,
+        mt103.account_with_institution
+    );
+    assert_eq!(reparsed.remittance_info, mt103.remittance_info);
 }
 
 #[test]
@@ -217,6 +243,13 @@ fn test_mt202_roundtrip() {
     assert_eq!(reparsed.amount, mt202.amount);
     assert_eq!(reparsed.currency, mt202.currency);
     assert_eq!(reparsed.value_date, mt202.value_date);
+
+    // Institution BICs must survive the round trip.
+    assert_eq!(
+        reparsed.beneficiary_institution,
+        mt202.beneficiary_institution
+    );
+    assert_eq!(reparsed.ordering_institution, mt202.ordering_institution);
 }
 
 #[test]
@@ -261,14 +294,251 @@ fn test_mt940_roundtrip() {
     );
     // Statement lines
     assert_eq!(reparsed.statement_lines.len(), mt940.statement_lines.len());
-    if let (Some(orig), Some(rp)) = (
-        mt940.statement_lines.first(),
-        reparsed.statement_lines.first(),
-    ) {
+    for (orig, rp) in mt940
+        .statement_lines
+        .iter()
+        .zip(reparsed.statement_lines.iter())
+    {
         assert_eq!(rp.amount, orig.amount);
         assert_eq!(rp.dc_mark, orig.dc_mark);
         assert_eq!(rp.value_date, orig.value_date);
+        assert_eq!(rp.entry_date, orig.entry_date);
+        assert_eq!(rp.transaction_type, orig.transaction_type);
+        assert_eq!(rp.reference, orig.reference);
+        assert_eq!(rp.institution_reference, orig.institution_reference);
+        assert_eq!(rp.information, orig.information);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for review blockers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rc_and_rd_marks_survive_camt053_roundtrip() {
+    let raw = "\
+{1:F01BANKBEBBAXXX0000000000}\
+{2:O9401200230615BANKBEBBAXXX00000000002306151200N}\
+{3:}\n{4:
+:20:STMT-RC-RD
+:25:NL91ABNA0417164300
+:28C:1/1
+:60F:C230614EUR10000,00
+:61:230615RC100,00NTRFREF-RC
+:61:230615RD50,00NTRFREF-RD
+:62F:C230615EUR9950,00
+-}{5:{CHK:GHI12345678}}";
+    let msg = parse(raw).unwrap();
+    let mt940 = parse_mt940(&msg.block4).unwrap();
+
+    let fwd = mt940_to_camt053(&mt940, "MSG001", "2023-06-15T10:00:00")
+        .unwrap()
+        .message;
+    let entries = &fwd.bk_to_cstmr_stmt.stmt[0].ntry;
+    // RC reverses a credit → debit with RvslInd; RD reverses a debit → credit.
+    assert!(matches!(
+        entries[0].cdt_dbt_ind,
+        mx20022_model::generated::camt::camt_053_001_11::CreditDebitCode::Dbit
+    ));
+    assert_eq!(
+        entries[0].rvsl_ind,
+        Some(mx20022_model::generated::camt::camt_053_001_11::TrueFalseIndicator(true))
+    );
+    assert!(matches!(
+        entries[1].cdt_dbt_ind,
+        mx20022_model::generated::camt::camt_053_001_11::CreditDebitCode::Crdt
+    ));
+    assert_eq!(
+        entries[1].rvsl_ind,
+        Some(mx20022_model::generated::camt::camt_053_001_11::TrueFalseIndicator(true))
+    );
+
+    let back = camt053_to_mt940(&fwd).unwrap();
+    let reparsed_msg = parse(&back.message).unwrap();
+    let reparsed = parse_mt940(&reparsed_msg.block4).unwrap();
+    assert_eq!(reparsed.statement_lines[0].dc_mark, "RC");
+    assert_eq!(reparsed.statement_lines[1].dc_mark, "RD");
+}
+
+#[test]
+fn non_iban_account_is_not_labelled_iban() {
+    let raw = MT103_RAW.replace("/DE89370400440532013000", "/12345678");
+    let msg = parse(&raw).unwrap();
+    let mt103 = parse_mt103(&msg.block4).unwrap();
+    let doc = mt103_to_pacs008(&mt103, "MSG001", "2023-06-15T10:00:00")
+        .unwrap()
+        .message;
+    let tx = &doc.fi_to_fi_cstmr_cdt_trf.cdt_trf_tx_inf[0];
+    let acct = tx.dbtr_acct.as_ref().unwrap();
+    match &acct.id {
+        Some(mx20022_model::common::ChoiceWrapper {
+            inner: pacs008::AccountIdentification4Choice::Othr(othr),
+        }) => assert_eq!(othr.id.0, "12345678"),
+        other => panic!("expected Othr account, got {other:?}"),
+    }
+}
+
+#[test]
+fn regulatory_reporting_survives_mt103_roundtrip() {
+    let raw = MT103_RAW.replace(":71A:SHA", ":71A:SHA\n:77B:/ORDER/RESIDENT\nNL/12345");
+    let msg = parse(&raw).unwrap();
+    let mt103 = parse_mt103(&msg.block4).unwrap();
+    let doc = mt103_to_pacs008(&mt103, "MSG001", "2023-06-15T10:00:00")
+        .unwrap()
+        .message;
+    let back = pacs008_to_mt103(&doc).unwrap();
+    let reparsed_msg = parse(&back.message).unwrap();
+    let reparsed = parse_mt103(&reparsed_msg.block4).unwrap();
+    assert_eq!(
+        reparsed.regulatory_reporting.as_deref(),
+        Some("/ORDER/RESIDENT\nNL/12345")
+    );
+}
+
+#[test]
+fn instd_amt_xchg_rate_and_intermediary_survive_mt103_roundtrip() {
+    let raw = MT103_RAW.replace(
+        ":52A:BANKBEBBXXX",
+        ":33B:EUR1100,00\n:36:1.1\n:56A:CHASUS33XXX\n:52A:BANKBEBBXXX",
+    );
+    let msg = parse(&raw).unwrap();
+    let mt103 = parse_mt103(&msg.block4).unwrap();
+    let doc = mt103_to_pacs008(&mt103, "MSG001", "2023-06-15T10:00:00")
+        .unwrap()
+        .message;
+    let tx = &doc.fi_to_fi_cstmr_cdt_trf.cdt_trf_tx_inf[0];
+    assert!(tx.instd_amt.is_some(), "InstdAmt must be mapped");
+    assert!(tx.xchg_rate.is_some(), "XchgRate must be mapped");
+    assert!(tx.intrmy_agt1.is_some(), "IntrmyAgt1 must be mapped");
+
+    let back = pacs008_to_mt103(&doc).unwrap();
+    let reparsed_msg = parse(&back.message).unwrap();
+    let reparsed = parse_mt103(&reparsed_msg.block4).unwrap();
+    assert_eq!(
+        reparsed
+            .instructed_amount
+            .as_ref()
+            .map(|a| a.value.as_str()),
+        Some("1100.00")
+    );
+    assert_eq!(reparsed.exchange_rate.as_deref(), Some("1.1"));
+    assert_eq!(
+        reparsed
+            .intermediary
+            .as_ref()
+            .and_then(|p| p.account.as_ref())
+            .and_then(|a| a.bic.as_deref()),
+        Some("CHASUS33XXX")
+    );
+}
+
+#[test]
+fn mt202_account_with_institution_and_beneficiary_account_survive_roundtrip() {
+    let raw = MT202_RAW.replace(
+        ":58A:CHASUS33XXX",
+        ":57A:CHASUS33XXX\n:58A:/12345678\nCHASUS33XXX",
+    );
+    let msg = parse(&raw).unwrap();
+    let mt202 = parse_mt202(&msg.block4).unwrap();
+    let doc = mt202_to_pacs009(&mt202, "MSG001", "2023-06-15T10:00:00")
+        .unwrap()
+        .message;
+    let tx = &doc.fi_cdt_trf.cdt_trf_tx_inf[0];
+    assert!(tx.cdtr_agt.is_some(), ":57A: must map to CdtrAgt");
+    assert!(tx.cdtr_acct.is_some(), ":58A: account must map to CdtrAcct");
+
+    let back = pacs009_to_mt202(&doc).unwrap();
+    let reparsed_msg = parse(&back.message).unwrap();
+    let reparsed = parse_mt202(&reparsed_msg.block4).unwrap();
+    assert_eq!(
+        reparsed.account_with_institution,
+        mt202.account_with_institution
+    );
+    assert_eq!(
+        reparsed.beneficiary_institution,
+        mt202.beneficiary_institution
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Whole-message expectations against fixed files (testdata/translation)
+// ---------------------------------------------------------------------------
+
+fn pair_file(pair: &str, name: &str) -> String {
+    let path = format!(
+        "{}/../../testdata/translation/{pair}/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+const MSG_ID: &str = "MSG001";
+const CRE_DT_TM: &str = "2023-06-15T10:00:00";
+
+#[test]
+fn mt103_pair_matches_expected_pacs008_xml() {
+    let input = pair_file("mt103_pacs008", "input.txt");
+    let msg = parse(&input).unwrap();
+    let mt103 = parse_mt103(&msg.block4).unwrap();
+    let result = mt103_to_pacs008(&mt103, MSG_ID, CRE_DT_TM).unwrap();
+    let xml = mx20022_parse::ser::to_string_message_with_declaration(&result.message).unwrap();
+    let expected = pair_file("mt103_pacs008", "expected_pacs008.xml");
+    pretty_assertions::assert_eq!(xml.trim(), expected.trim());
+}
+
+#[test]
+fn mt103_pair_matches_expected_mt103_text() {
+    let input = pair_file("mt103_pacs008", "input.txt");
+    let msg = parse(&input).unwrap();
+    let mt103 = parse_mt103(&msg.block4).unwrap();
+    let doc = mt103_to_pacs008(&mt103, MSG_ID, CRE_DT_TM).unwrap().message;
+    let result = pacs008_to_mt103(&doc).unwrap();
+    let expected = pair_file("mt103_pacs008", "expected_mt103.txt");
+    pretty_assertions::assert_eq!(result.message.trim(), expected.trim());
+}
+
+#[test]
+fn mt202_pair_matches_expected_pacs009_xml() {
+    let input = pair_file("mt202_pacs009", "input.txt");
+    let msg = parse(&input).unwrap();
+    let mt202 = parse_mt202(&msg.block4).unwrap();
+    let result = mt202_to_pacs009(&mt202, MSG_ID, CRE_DT_TM).unwrap();
+    let xml = mx20022_parse::ser::to_string_message_with_declaration(&result.message).unwrap();
+    let expected = pair_file("mt202_pacs009", "expected_pacs009.xml");
+    pretty_assertions::assert_eq!(xml.trim(), expected.trim());
+}
+
+#[test]
+fn mt202_pair_matches_expected_mt202_text() {
+    let input = pair_file("mt202_pacs009", "input.txt");
+    let msg = parse(&input).unwrap();
+    let mt202 = parse_mt202(&msg.block4).unwrap();
+    let doc = mt202_to_pacs009(&mt202, MSG_ID, CRE_DT_TM).unwrap().message;
+    let result = pacs009_to_mt202(&doc).unwrap();
+    let expected = pair_file("mt202_pacs009", "expected_mt202.txt");
+    pretty_assertions::assert_eq!(result.message.trim(), expected.trim());
+}
+
+#[test]
+fn mt940_pair_matches_expected_camt053_xml() {
+    let input = pair_file("mt940_camt053", "input.txt");
+    let msg = parse(&input).unwrap();
+    let mt940 = parse_mt940(&msg.block4).unwrap();
+    let result = mt940_to_camt053(&mt940, MSG_ID, CRE_DT_TM).unwrap();
+    let xml = mx20022_parse::ser::to_string_message_with_declaration(&result.message).unwrap();
+    let expected = pair_file("mt940_camt053", "expected_camt053.xml");
+    pretty_assertions::assert_eq!(xml.trim(), expected.trim());
+}
+
+#[test]
+fn mt940_pair_matches_expected_mt940_text() {
+    let input = pair_file("mt940_camt053", "input.txt");
+    let msg = parse(&input).unwrap();
+    let mt940 = parse_mt940(&msg.block4).unwrap();
+    let doc = mt940_to_camt053(&mt940, MSG_ID, CRE_DT_TM).unwrap().message;
+    let result = camt053_to_mt940(&doc).unwrap();
+    let expected = pair_file("mt940_camt053", "expected_mt940.txt");
+    pretty_assertions::assert_eq!(result.message.trim(), expected.trim());
 }
 
 // ---------------------------------------------------------------------------

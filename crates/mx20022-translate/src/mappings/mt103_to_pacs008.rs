@@ -156,6 +156,48 @@ pub fn mt103_to_pacs008(
     });
 
     // ------------------------------------------------------------------
+    // RgltryRptg (:77B:)
+    // ------------------------------------------------------------------
+    let rgltry_rptg = mt103
+        .regulatory_reporting
+        .as_ref()
+        .map(|text| {
+            let inf: Vec<pacs008::Max35Text> = text
+                .chars()
+                .collect::<Vec<_>>()
+                .chunks(35)
+                .map(|c| pacs008::Max35Text(c.iter().collect()))
+                .collect();
+            vec![pacs008::RegulatoryReporting3 {
+                dbt_cdt_rptg_ind: None,
+                authrty: None,
+                dtls: vec![pacs008::StructuredRegulatoryReporting3 {
+                    tp: None,
+                    dt: None,
+                    ctry: None,
+                    cd: None,
+                    amt: None,
+                    inf,
+                }],
+            }]
+        })
+        .unwrap_or_default();
+
+    // ------------------------------------------------------------------
+    // Agent accounts (:52A: / :57A: account lines)
+    // ------------------------------------------------------------------
+    let dbtr_agt_acct = mt103
+        .ordering_institution
+        .as_ref()
+        .and_then(|p| p.account.as_ref())
+        .and_then(account_to_cash_account);
+    let cdtr_agt_acct = mt103
+        .account_with_institution
+        .as_ref()
+        .and_then(|p| p.account.as_ref())
+        .and_then(account_to_cash_account);
+
+    // ------------------------------------------------------------------
     // Warn about unmapped fields
     // ------------------------------------------------------------------
     if mt103.senders_correspondent.is_some() {
@@ -209,16 +251,16 @@ pub fn mt103_to_pacs008(
         dbtr,
         dbtr_acct,
         dbtr_agt,
-        dbtr_agt_acct: None,
+        dbtr_agt_acct,
         cdtr_agt,
-        cdtr_agt_acct: None,
+        cdtr_agt_acct,
         cdtr,
         cdtr_acct,
         ultmt_cdtr: None,
         instr_for_cdtr_agt: vec![],
         instr_for_nxt_agt: vec![],
         purp: None,
-        rgltry_rptg: vec![],
+        rgltry_rptg,
         tax: None,
         rltd_rmt_inf: vec![],
         rmt_inf,
@@ -327,6 +369,60 @@ JANE SMITH
             assert_eq!(iban.0, "DE89370400440532013000");
         } else {
             panic!("expected IBAN account");
+        }
+    }
+
+    #[test]
+    fn address_lines_map_to_postal_address() {
+        let msg = parse(MT103_RAW).unwrap();
+        let mt103 = parse_mt103(&msg.block4).unwrap();
+        let result = mt103_to_pacs008(&mt103, "MSG005", "2023-06-15T10:00:00").unwrap();
+        let tx = &result.message.fi_to_fi_cstmr_cdt_trf.cdt_trf_tx_inf[0];
+        let adr = tx.dbtr.pstl_adr.as_ref().expect("address mapped");
+        let lines: Vec<&str> = adr.adr_line.iter().map(|l| l.0.as_str()).collect();
+        assert_eq!(lines, vec!["123 MAIN STREET"]);
+    }
+
+    #[test]
+    fn regulatory_reporting_maps_to_rgltry_rptg() {
+        let raw = MT103_RAW.replace(":71A:SHA", ":71A:SHA\n:77B:/ORDER/RESIDENT\nNL/12345");
+        let msg = parse(&raw).unwrap();
+        let mt103 = parse_mt103(&msg.block4).unwrap();
+        let result = mt103_to_pacs008(&mt103, "MSG006", "2023-06-15T10:00:00").unwrap();
+        let tx = &result.message.fi_to_fi_cstmr_cdt_trf.cdt_trf_tx_inf[0];
+        assert_eq!(tx.rgltry_rptg.len(), 1);
+        let inf: Vec<&str> = tx.rgltry_rptg[0].dtls[0]
+            .inf
+            .iter()
+            .map(|t| t.0.as_str())
+            .collect();
+        assert_eq!(inf.join("\n"), "/ORDER/RESIDENT\nNL/12345");
+    }
+
+    #[test]
+    fn account_with_institution_bic_maps_to_cdtr_agt_bicfi() {
+        let raw = MT103_RAW.replace(":71A:SHA", ":57A:/12345678\nBANKDEFFXXXX\n:71A:SHA");
+        let msg = parse(&raw).unwrap();
+        let mt103 = parse_mt103(&msg.block4).unwrap();
+        let result = mt103_to_pacs008(&mt103, "MSG007", "2023-06-15T10:00:00").unwrap();
+        let tx = &result.message.fi_to_fi_cstmr_cdt_trf.cdt_trf_tx_inf[0];
+        assert_eq!(
+            tx.cdtr_agt
+                .fin_instn_id
+                .bicfi
+                .as_ref()
+                .map(|b| b.0.as_str()),
+            Some("BANKDEFFXXXX")
+        );
+        assert!(tx.cdtr_agt.fin_instn_id.nm.is_none());
+        let acct = tx.cdtr_agt_acct.as_ref().expect(":57A: account mapped");
+        if let Some(mx20022_model::common::ChoiceWrapper {
+            inner: pacs008::AccountIdentification4Choice::Othr(othr),
+        }) = &acct.id
+        {
+            assert_eq!(othr.id.0, "12345678");
+        } else {
+            panic!("expected Othr account");
         }
     }
 }

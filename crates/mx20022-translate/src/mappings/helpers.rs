@@ -9,7 +9,8 @@
 use mx20022_model::common::ChoiceWrapper;
 use mx20022_model::generated::pacs::pacs_008_001_13 as pacs008;
 
-use crate::mappings::error::TranslationError;
+use crate::mappings::charset::to_swift_charset;
+use crate::mappings::error::{TranslationError, TranslationWarnings};
 use crate::mt::fields::common::{Account, PartyInfo};
 
 // ---------------------------------------------------------------------------
@@ -18,25 +19,30 @@ use crate::mt::fields::common::{Account, PartyInfo};
 
 /// Convert an MT [`PartyInfo`] to a `pacs.008` `PartyIdentification272`.
 ///
-/// The name is mapped to `Nm`.  Address lines are not populated (they do not
-/// survive the MT format cleanly enough to be useful).
-///
-/// # Examples
-///
-/// ```rust,ignore
-/// let p = PartyInfo { name: Some("ACME CORP".into()), ..Default::default() };
-/// let id = party_to_party_id(&p);
-/// assert_eq!(id.nm.map(|n| n.0), Some("ACME CORP".to_owned()));
-/// ```
+/// The name is mapped to `Nm` and any address lines to `PstlAdr/AdrLine`.
 pub fn party_to_party_id(party: &PartyInfo) -> pacs008::PartyIdentification272 {
     let nm = party
         .name
         .as_deref()
         .map(|n| pacs008::Max140Text(n.to_string()));
 
+    let pstl_adr = if party.address_lines.is_empty() {
+        None
+    } else {
+        let adr_line = party
+            .address_lines
+            .iter()
+            .map(|l| pacs008::Max70Text(l.clone()))
+            .collect();
+        pacs008::PostalAddress27::builder()
+            .adr_line(adr_line)
+            .build()
+            .ok()
+    };
+
     pacs008::PartyIdentification272 {
         nm,
-        pstl_adr: None,
+        pstl_adr,
         id: None,
         ctry_of_res: None,
         ctct_dtls: None,
@@ -191,6 +197,144 @@ pub fn iso_date_to_yymmdd(iso: &str) -> Result<String, TranslationError> {
 }
 
 // ---------------------------------------------------------------------------
+// Amount formatting
+// ---------------------------------------------------------------------------
+
+/// Format an ISO decimal amount string for a SWIFT field.
+///
+/// SWIFT requires a comma as the decimal separator, even for whole amounts
+/// (`1000` → `1000,`). The value must be a non-negative decimal number.
+///
+/// # Errors
+///
+/// Returns [`TranslationError::InvalidFieldValue`] when the value is not a
+/// plain non-negative decimal number.
+pub fn format_swift_amount(value: &str) -> Result<String, TranslationError> {
+    let invalid = || TranslationError::InvalidFieldValue {
+        field: "amount".into(),
+        detail: format!("invalid ISO amount '{value}'"),
+    };
+    if value.is_empty() || value.matches('.').count() > 1 {
+        return Err(invalid());
+    }
+    let (int_part, frac_part) = match value.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (value, ""),
+    };
+    if int_part.is_empty()
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    Ok(format!("{int_part},{frac_part}"))
+}
+
+// ---------------------------------------------------------------------------
+// SWIFT text sanitisation and field-injection guards
+// ---------------------------------------------------------------------------
+
+/// Field tags whose values may legitimately span multiple lines.
+const MULTILINE_TAG_BASES: &[&str] = &[
+    "50", "52", "53", "54", "56", "57", "58", "59", "61", "70", "72", "77", "86",
+];
+
+/// Whether a field tag may carry a multi-line value.
+fn is_multiline_tag(tag: &str) -> bool {
+    let base = tag.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    MULTILINE_TAG_BASES.contains(&base)
+}
+
+/// Reject field values that could forge SWIFT fields or break block structure.
+///
+/// Rules:
+/// - Values must be ASCII (SWIFT FIN character set).
+/// - Braces are never allowed (they delimit blocks).
+/// - Carriage returns are never allowed (output uses `\n` only).
+/// - Single-line fields must not contain newlines.
+/// - In multi-line fields, no line may start with `:` (forges a field tag)
+///   or `-` (forges the block-4 terminator).
+///
+/// # Errors
+///
+/// Returns [`TranslationError::InvalidFieldValue`] on any violation.
+pub fn validate_mt_field(tag: &str, value: &str) -> Result<(), TranslationError> {
+    let field = format!(":{tag}:");
+    let reject = |detail: &str| TranslationError::InvalidFieldValue {
+        field: field.clone(),
+        detail: detail.to_string(),
+    };
+
+    if !value.is_ascii() {
+        return Err(reject(
+            "non-ASCII characters are not allowed in SWIFT fields",
+        ));
+    }
+    if value.contains('{') || value.contains('}') {
+        return Err(reject("braces are not allowed in SWIFT field values"));
+    }
+    if value.contains('\r') {
+        return Err(reject(
+            "carriage returns are not allowed in SWIFT field values",
+        ));
+    }
+    if value.contains('\n') {
+        if !is_multiline_tag(tag) {
+            return Err(reject("newlines are not allowed in single-line fields"));
+        }
+        for line in value.lines() {
+            if line.starts_with(':') || line.starts_with('-') {
+                return Err(reject(
+                    "lines starting with ':' or '-' would forge SWIFT fields",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Convert text to the SWIFT character set and validate it for a field.
+///
+/// Non-SWIFT characters are replaced with ASCII approximations and a
+/// data-loss warning is recorded. The result is then checked by
+/// [`validate_mt_field`], so injection attempts fail the translation.
+///
+/// # Errors
+///
+/// Returns [`TranslationError::InvalidFieldValue`] when the converted text
+/// is unsafe for the field.
+pub fn swift_text(
+    tag: &str,
+    value: &str,
+    warnings: &mut TranslationWarnings,
+) -> Result<String, TranslationError> {
+    let (converted, replaced) = to_swift_charset(value);
+    if replaced {
+        warnings.add(
+            format!(":{tag}:"),
+            "non-SWIFT characters replaced with ASCII approximations",
+        );
+    }
+    validate_mt_field(tag, &converted)?;
+    Ok(converted)
+}
+
+/// Check that a BIC has the SWIFT shape: 8 or 11 uppercase alphanumeric
+/// characters, with a two-letter country code in positions 5–6.
+#[must_use]
+pub fn is_valid_bic(bic: &str) -> bool {
+    let bytes = bic.as_bytes();
+    if bytes.len() != 8 && bytes.len() != 11 {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && bytes[4].is_ascii_uppercase()
+        && bytes[5].is_ascii_uppercase()
+}
+
+// ---------------------------------------------------------------------------
 // MT message formatter
 // ---------------------------------------------------------------------------
 
@@ -203,18 +347,27 @@ pub fn iso_date_to_yymmdd(iso: &str) -> Result<String, TranslationError> {
 /// ...
 /// -}{5:{CHK:000000000000}}
 /// ```
+///
+/// Every field value is checked by [`validate_mt_field`] so message text
+/// cannot forge fields or break the block structure.
+///
+/// # Errors
+///
+/// Returns [`TranslationError::InvalidFieldValue`] when a field value is
+/// unsafe (newlines in single-line fields, forged field lines, braces).
 pub fn format_mt_message(
     msg_type: &str,
     sender_bic: &str,
     receiver_bic: &str,
     fields: &[(String, String)],
-) -> String {
+) -> Result<String, TranslationError> {
     // Pad BIC to 12 chars (LT address format)
     let sender_lt = pad_lt_address(sender_bic);
     let receiver_lt = pad_lt_address(receiver_bic);
 
     let mut body = String::new();
     for (tag, value) in fields {
+        validate_mt_field(tag, value)?;
         body.push(':');
         body.push_str(tag);
         body.push(':');
@@ -222,9 +375,9 @@ pub fn format_mt_message(
         body.push('\n');
     }
 
-    format!(
+    Ok(format!(
         "{{1:F01{sender_lt}0000000000}}{{2:I{msg_type}{receiver_lt}N}}{{4:\n{body}-}}{{5:{{CHK:000000000000}}}}"
-    )
+    ))
 }
 
 /// Pad or truncate a BIC to a 12-character LT address.
@@ -300,6 +453,90 @@ mod tests {
         };
         let id = party_to_party_id(&party);
         assert_eq!(id.nm.as_ref().map(|n| n.0.as_str()), Some("JOHN DOE"));
+    }
+
+    #[test]
+    fn party_to_party_id_maps_address_lines() {
+        let party = PartyInfo {
+            name: Some("JOHN DOE".into()),
+            address_lines: vec!["123 MAIN ST".into(), "ANYTOWN".into()],
+            ..Default::default()
+        };
+        let id = party_to_party_id(&party);
+        let adr = id.pstl_adr.expect("address must be mapped");
+        let lines: Vec<&str> = adr.adr_line.iter().map(|l| l.0.as_str()).collect();
+        assert_eq!(lines, vec!["123 MAIN ST", "ANYTOWN"]);
+    }
+
+    #[test]
+    fn format_swift_amount_always_writes_comma() {
+        assert_eq!(format_swift_amount("1000").unwrap(), "1000,");
+        assert_eq!(format_swift_amount("1000.00").unwrap(), "1000,00");
+        assert_eq!(format_swift_amount("1000.5").unwrap(), "1000,5");
+    }
+
+    #[test]
+    fn format_swift_amount_rejects_non_numeric() {
+        assert!(format_swift_amount("").is_err());
+        assert!(format_swift_amount("-1").is_err());
+        assert!(format_swift_amount("10€0").is_err());
+        assert!(format_swift_amount("1.2.3").is_err());
+        assert!(format_swift_amount("abc").is_err());
+    }
+
+    #[test]
+    fn validate_mt_field_rejects_newline_in_single_line_field() {
+        let err = validate_mt_field("20", "REF1\n:32A:240101USD999999,00").unwrap_err();
+        assert!(matches!(err, TranslationError::InvalidFieldValue { .. }));
+    }
+
+    #[test]
+    fn validate_mt_field_rejects_forged_field_line_in_narrative() {
+        assert!(validate_mt_field("86", "info\n:62F:C240101USD0,00").is_err());
+        assert!(validate_mt_field("70", "info\n-}").is_err());
+    }
+
+    #[test]
+    fn validate_mt_field_rejects_braces() {
+        assert!(validate_mt_field("20", "REF{1}").is_err());
+        assert!(validate_mt_field("70", "info }{4:").is_err());
+    }
+
+    #[test]
+    fn validate_mt_field_allows_multiline_party() {
+        assert!(validate_mt_field("50K", "/DE89370400440532013000\nJOHN DOE\n123 MAIN ST").is_ok());
+        assert!(validate_mt_field("61", "2306150615DN1000,50NTRFREF\nsupplementary").is_ok());
+    }
+
+    #[test]
+    fn swift_text_replaces_non_swift_chars_and_warns() {
+        let mut warnings = TranslationWarnings::default();
+        let out = swift_text("50K", "Müller", &mut warnings).unwrap();
+        assert_eq!(out, "Muller");
+        assert_eq!(warnings.warnings.len(), 1);
+        assert!(warnings.warnings[0].message.contains("replaced"));
+    }
+
+    #[test]
+    fn swift_text_rejects_injection_after_conversion() {
+        let mut warnings = TranslationWarnings::default();
+        assert!(swift_text("20", "REF\n:32A:fake", &mut warnings).is_err());
+    }
+
+    #[test]
+    fn is_valid_bic_shape() {
+        assert!(is_valid_bic("CHASUS33"));
+        assert!(is_valid_bic("CHASUS33XXX"));
+        assert!(!is_valid_bic("Deutsche Bank AG"));
+        assert!(!is_valid_bic("CHASUS3"));
+        assert!(!is_valid_bic("CHAS1S33")); // country must be letters
+    }
+
+    #[test]
+    fn format_mt_message_rejects_injected_field() {
+        let fields = vec![("20".to_string(), "REF\n:32A:240101USD999999,00".to_string())];
+        let err = format_mt_message("103", "BANKBEBBAXXX", "BANKDEFFXXXX", &fields).unwrap_err();
+        assert!(matches!(err, TranslationError::InvalidFieldValue { .. }));
     }
 
     #[test]

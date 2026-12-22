@@ -20450,4 +20450,7 @@ impl crate::common::validate::IsoMessage for Document {
     fn root_path(&self) -> &'static str {
         "/Document"
     }
+    fn xml_namespace(&self) -> &'static str {
+        "urn:iso:std:iso:20022:tech:xsd:camt.029.001.12"
+    }
 }

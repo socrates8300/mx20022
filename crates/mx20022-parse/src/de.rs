@@ -12,6 +12,8 @@
 //! let _hdr: BusinessApplicationHeaderV04 = from_str(xml).unwrap();
 //! ```
 
+use std::borrow::Cow;
+
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde::de::DeserializeOwned;
@@ -144,12 +146,22 @@ pub fn document_xml(xml: &str) -> Result<&str, ParseError> {
 ///
 /// The root element name must match the serde rename of the target type.
 ///
+/// # Supplementary data
+///
+/// ISO 20022 supplementary envelopes (`SplmtryData/Envlp`) accept arbitrary
+/// XML, while the generated model represents that payload as a string.
+/// The opaque contents of every `SplmtryData/Envlp` element are therefore
+/// **dropped** (replaced by a placeholder string) before deserialization.
+/// Use [`strip_opaque_envelopes`] directly when you need to inspect or
+/// preserve the original supplementary XML.
+///
 /// # Errors
 ///
 /// Returns [`ParseError::Deserialize`] if the XML is malformed or does not
 /// match the expected schema.
 pub fn from_str<T: DeserializeOwned>(xml: &str) -> Result<T, ParseError> {
-    quick_xml::de::from_str(xml).map_err(ParseError::Deserialize)
+    let view = strip_opaque_envelopes(xml)?;
+    quick_xml::de::from_str(&view).map_err(ParseError::Deserialize)
 }
 
 /// Deserialize an ISO 20022 XML message from a buffered reader.
@@ -168,7 +180,95 @@ pub fn from_str<T: DeserializeOwned>(xml: &str) -> Result<T, ParseError> {
 /// Returns [`ParseError::Deserialize`] if the XML is malformed or does not
 /// match the expected schema.
 pub fn from_reader<R: std::io::BufRead, T: DeserializeOwned>(reader: R) -> Result<T, ParseError> {
-    quick_xml::de::from_reader(reader).map_err(ParseError::Deserialize)
+    let mut buf = String::new();
+    let mut reader = reader;
+    reader.read_to_string(&mut buf)?;
+    from_str(&buf)
+}
+
+/// Replace the opaque contents of every `SplmtryData/Envlp` element with a
+/// placeholder string so the generated model can deserialize the message.
+///
+/// ISO 20022 supplementary envelopes accept `##any` content, while the
+/// generated model represents that payload as a string. `quick-xml` cannot
+/// deserialize nested elements into that string. This function removes only
+/// the opaque contents of `SplmtryData/Envlp`, allocating when such content
+/// exists and otherwise retaining the borrowed input.
+///
+/// **Data loss:** the original supplementary XML is dropped from the returned
+/// view. Keep the original input when the supplementary content matters.
+///
+/// # Errors
+///
+/// Returns [`ParseError::InvalidEnvelope`] when the XML is malformed or
+/// positions exceed the addressable input size.
+pub fn strip_opaque_envelopes(xml: &str) -> Result<Cow<'_, str>, ParseError> {
+    let mut reader = Reader::from_str(xml);
+    let mut stack = Vec::<String>::new();
+    let mut active_envelope: Option<(usize, usize)> = None;
+    let mut opaque_ranges = Vec::<(usize, usize)>::new();
+
+    loop {
+        let event_start = usize::try_from(reader.buffer_position()).map_err(|_| {
+            ParseError::InvalidEnvelope(
+                "Document position exceeds addressable input size".to_owned(),
+            )
+        })?;
+        let event = reader.read_event().map_err(|error| {
+            ParseError::InvalidEnvelope(format!("malformed Document XML: {error}"))
+        })?;
+
+        match event {
+            Event::Start(element) => {
+                let local_name = element.local_name().as_ref().to_owned();
+                if active_envelope.is_none()
+                    && local_name == "Envlp"
+                    && stack
+                        .last()
+                        .is_some_and(|parent| parent.as_str() == "SplmtryData")
+                {
+                    let content_start =
+                        usize::try_from(reader.buffer_position()).map_err(|_| {
+                            ParseError::InvalidEnvelope(
+                                "Document position exceeds addressable input size".to_owned(),
+                            )
+                        })?;
+                    active_envelope = Some((stack.len(), content_start));
+                }
+                stack.push(local_name);
+            }
+            Event::End(_) => {
+                let Some(depth) = stack.len().checked_sub(1) else {
+                    return Err(ParseError::InvalidEnvelope(
+                        "Document contains an unmatched closing element".to_owned(),
+                    ));
+                };
+                if let Some((envelope_depth, content_start)) = active_envelope {
+                    if envelope_depth == depth {
+                        opaque_ranges.push((content_start, event_start));
+                        active_envelope = None;
+                    }
+                }
+                stack.pop();
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    if opaque_ranges.is_empty() {
+        return Ok(Cow::Borrowed(xml));
+    }
+
+    let mut view = String::with_capacity(xml.len());
+    let mut cursor = 0usize;
+    for (start, end) in opaque_ranges {
+        view.push_str(&xml[cursor..start]);
+        view.push_str("supplementary-data-omitted");
+        cursor = end;
+    }
+    view.push_str(&xml[cursor..]);
+    Ok(Cow::Owned(view))
 }
 
 /// Deserialize an ISO 20022 XML message and tag any deserialization
@@ -192,7 +292,8 @@ pub fn from_reader<R: std::io::BufRead, T: DeserializeOwned>(reader: R) -> Resul
 /// [`ParseError::Deserialize`] otherwise.
 pub fn from_str_in_envelope<T: DeserializeOwned>(xml: &str) -> Result<T, ParseError> {
     let detected = detect_message_type(xml).ok();
-    quick_xml::de::from_str(xml).map_err(|e| match detected {
+    let view = strip_opaque_envelopes(xml)?;
+    quick_xml::de::from_str(&view).map_err(|e| match detected {
         Some(id) => ParseError::DeserializeIn {
             context: id.dotted(),
             source: e,

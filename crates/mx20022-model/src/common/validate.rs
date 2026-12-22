@@ -116,6 +116,10 @@ pub trait IsoMessage: Validatable {
     /// The root XML element path (e.g. `"/Document"`).
     fn root_path(&self) -> &'static str;
 
+    /// The XML namespace URI of the message schema
+    /// (e.g. `"urn:iso:std:iso:20022:tech:xsd:pacs.008.001.13"`).
+    fn xml_namespace(&self) -> &'static str;
+
     /// Validate all XSD constraints starting from the root path.
     ///
     /// Convenience method that calls [`Validatable::validate_constraints`]

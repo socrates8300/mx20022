@@ -1625,6 +1625,7 @@ impl BusinessApplicationHeader8 {
     }
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename = "AppHdr")]
 pub struct BusinessApplicationHeaderV04 {
     #[serde(rename = "CharSet")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5604,5 +5605,8 @@ impl crate::common::validate::IsoMessage for BusinessApplicationHeaderV04 {
     }
     fn root_path(&self) -> &'static str {
         "/AppHdr"
+    }
+    fn xml_namespace(&self) -> &'static str {
+        "urn:iso:std:iso:20022:tech:xsd:head.001.001.04"
     }
 }

@@ -22,6 +22,7 @@ mx20022-translate = { workspace = true }
 mx20022-codegen = { workspace = true }
 mx20022-model = { workspace = true, features = ["all"] }
 clap.workspace = true
+serde.workspace = true
 
 [lints]
 workspace = true

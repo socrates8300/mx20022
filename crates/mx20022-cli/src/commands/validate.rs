@@ -14,6 +14,7 @@
 
 use std::path::Path;
 
+use super::schema_check;
 use super::xml_extract::{extract_all_attributes, extract_all_elements, extract_element};
 use super::MAX_FILE_SIZE;
 use mx20022_parse::envelope::detect_message_type;
@@ -33,6 +34,8 @@ pub enum ValidateError {
     FileTooLarge { size: u64, max: u64 },
     /// An unknown scheme was specified with `--scheme`.
     UnknownScheme(String),
+    /// The scheme has no field rules for the detected message type.
+    SchemeNoRules { scheme: String, message: String },
     /// Validation completed but errors were found.
     ValidationFailed { error_count: usize },
 }
@@ -52,6 +55,12 @@ impl std::fmt::Display for ValidateError {
                 write!(
                     f,
                     "unknown scheme `{s}`; expected one of: fednow, sepa, cbpr"
+                )
+            }
+            ValidateError::SchemeNoRules { scheme, message } => {
+                write!(
+                    f,
+                    "scheme `{scheme}` has no field rules for message `{message}`"
                 )
             }
             ValidateError::ValidationFailed { error_count } => {
@@ -80,6 +89,7 @@ impl std::error::Error for ValidateError {
             ValidateError::Parse(e) => Some(e),
             ValidateError::FileTooLarge { .. }
             | ValidateError::UnknownScheme(_)
+            | ValidateError::SchemeNoRules { .. }
             | ValidateError::ValidationFailed { .. } => None,
         }
     }
@@ -146,8 +156,24 @@ pub fn run(file: &Path, scheme: Option<&str>) -> Result<(), ValidateError> {
     }
     println!();
 
+    // A scheme that cannot check this message's fields must not report a
+    // false "OK".
+    if let Some(v) = scheme_validator.as_deref() {
+        if !v.has_field_rules(&msg_id.dotted()) {
+            return Err(ValidateError::SchemeNoRules {
+                scheme: v.name().to_owned(),
+                message: msg_id.dotted(),
+            });
+        }
+    }
+
     let registry = RuleRegistry::with_defaults();
     let mut result = ValidationResult::default();
+
+    // --- XSD schema constraints (typed model) -------------------------------
+    result
+        .errors
+        .extend(schema_check::schema_findings(&xml, &msg_id.dotted()));
 
     // --- BIC fields --------------------------------------------------------
     // BICFI appears in both AppHdr and pacs messages.

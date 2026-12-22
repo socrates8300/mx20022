@@ -226,6 +226,13 @@ fn parse_balance(field: &TagField) -> Result<Balance, MtError> {
     let tag = &field.tag;
     let s = field.value.trim();
 
+    if !s.is_ascii() {
+        return Err(MtError::InvalidFieldValue {
+            tag: tag.clone(),
+            detail: format!("non-ASCII character in balance '{s}'"),
+        });
+    }
+
     // balance_type is encoded in the tag suffix (F or M).
     let balance_type = tag
         .chars()
@@ -279,6 +286,13 @@ fn parse_balance(field: &TagField) -> Result<Balance, MtError> {
 /// Format: `YYMMDD[MMDD]D/C[letter]Amount,NType Reference[//Institution][newline supplementary]`
 fn parse_61(s: &str) -> Result<StatementLine, MtError> {
     let tag = "61";
+
+    if !s.is_ascii() {
+        return Err(MtError::InvalidFieldValue {
+            tag: tag.to_string(),
+            detail: format!("non-ASCII character in statement line '{s}'"),
+        });
+    }
 
     // Split on newlines to separate the first-line packed data from supplementary.
     let mut line_iter = s.lines();

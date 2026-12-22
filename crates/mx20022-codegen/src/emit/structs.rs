@@ -29,7 +29,14 @@ use super::util::{apply_cardinality, make_ident, standard_derives};
 ///
 /// When a field uses `Cardinality::BoundedVec(n)`, a doc comment noting the
 /// maximum is emitted before the field.
-pub fn emit_struct(def: &StructDef, choice_types: &HashSet<String>) -> TokenStream {
+/// Emit a struct, renaming the root element when the XSD root element name
+/// differs from the generated type name (e.g. `AppHdr` for
+/// `BusinessApplicationHeaderV04`).
+pub fn emit_struct_with_root(
+    def: &StructDef,
+    choice_types: &HashSet<String>,
+    root_xml_name: Option<&str>,
+) -> TokenStream {
     let derives = standard_derives();
     let name = make_ident(&def.name);
 
@@ -39,8 +46,14 @@ pub fn emit_struct(def: &StructDef, choice_types: &HashSet<String>) -> TokenStre
         .map(|f| emit_field(f, choice_types))
         .collect();
 
+    let root_rename = match root_xml_name {
+        Some(xml) if xml != def.name => quote! { #[serde(rename = #xml)] },
+        _ => quote! {},
+    };
+
     quote! {
         #derives
+        #root_rename
         pub struct #name {
             #fields
         }
@@ -142,7 +155,7 @@ mod tests {
                 Cardinality::Required,
             )],
         };
-        let ts = emit_struct(&def, &empty_choices());
+        let ts = emit_struct_with_root(&def, &empty_choices(), None);
         let src = ts.to_string();
         assert!(src.contains("pub struct MyStruct"));
         assert!(src.contains("pub biz_msg_idr : Max35Text"));
@@ -160,7 +173,7 @@ mod tests {
                 Cardinality::Optional,
             )],
         };
-        let ts = emit_struct(&def, &empty_choices());
+        let ts = emit_struct_with_root(&def, &empty_choices(), None);
         let src = ts.to_string();
         assert!(src.contains("Option < String >"), "src = {src}");
         assert!(src.contains("skip_serializing_if"));
@@ -177,7 +190,7 @@ mod tests {
                 Cardinality::Vec,
             )],
         };
-        let ts = emit_struct(&def, &empty_choices());
+        let ts = emit_struct_with_root(&def, &empty_choices(), None);
         let src = ts.to_string();
         assert!(src.contains("Vec < ItemType >"), "src = {src}");
         assert!(src.contains("Vec::is_empty"));
@@ -195,7 +208,7 @@ mod tests {
                 Cardinality::BoundedVec(5),
             )],
         };
-        let ts = emit_struct(&def, &empty_choices());
+        let ts = emit_struct_with_root(&def, &empty_choices(), None);
         let src = ts.to_string();
         assert!(src.contains("Vec < ItemType >"), "src = {src}");
         // Doc comment about the upper bound.
@@ -214,7 +227,7 @@ mod tests {
                 Cardinality::Required,
             )],
         };
-        let ts = emit_struct(&def, &empty_choices());
+        let ts = emit_struct_with_root(&def, &empty_choices(), None);
         let src = ts.to_string();
         // proc_macro2 formats raw idents as "r#type".
         assert!(src.contains("r#type"), "src = {src}");
@@ -231,7 +244,7 @@ mod tests {
                 Cardinality::Required,
             )],
         };
-        let ts = emit_struct(&def, &empty_choices());
+        let ts = emit_struct_with_root(&def, &empty_choices(), None);
         let src = ts.to_string();
         assert!(src.contains("pub active : bool"), "src = {src}");
     }
@@ -242,7 +255,7 @@ mod tests {
             name: "EmptyStruct".to_owned(),
             fields: vec![],
         };
-        let ts = emit_struct(&def, &empty_choices());
+        let ts = emit_struct_with_root(&def, &empty_choices(), None);
         let file_str = ts.to_string();
         syn::parse_file(&file_str).expect("must be parseable Rust");
     }
@@ -260,7 +273,7 @@ mod tests {
             )],
         };
         let choices = choice_set(&["Party51Choice"]);
-        let ts = emit_struct(&def, &choices);
+        let ts = emit_struct_with_root(&def, &choices, None);
         let src = ts.to_string();
         // Should contain ChoiceWrapper<Party51Choice>
         assert!(
@@ -285,7 +298,7 @@ mod tests {
             )],
         };
         let choices = choice_set(&["MyChoice"]);
-        let ts = emit_struct(&def, &choices);
+        let ts = emit_struct_with_root(&def, &choices, None);
         let src = ts.to_string();
         assert!(
             src.contains("Option < crate :: common :: ChoiceWrapper < MyChoice > >"),
