@@ -26,7 +26,7 @@ categories = ["encoding", "parser-implementations", "finance"]
 serde = { version = "1", features = ["derive"] }
 serde_ignored = "0.1"
 # Collections
-indexmap = ">=2, <2.15"
+indexmap = ">=2, <2.16"
 # XML
 quick-xml = { version = "0.42", features = ["serialize"] }
 # Error handling
